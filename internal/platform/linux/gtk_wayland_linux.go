@@ -418,6 +418,7 @@ func (s *waylandSurface) attach() error {
 	s.positioned(s.offsetX, s.offsetY)
 	s.w.scene.DamageAll()
 	s.resized(w)
+	s.present(w)
 	// A new subsurface takes effect with the next commit of its parent: make GTK draw once more.
 	w.g.widgetQueueDraw(w.toplevel)
 	return nil
@@ -481,15 +482,14 @@ func (s *waylandSurface) resized(w *gtkWindow) {
 	if s.child == 0 {
 		return
 	}
+	// An old size may return before the compositor releases its buffer.
 	for _, b := range s.buffers {
-		b.destroy()
+		b.pending.Set(render.Scissor{Right: b.width, Bottom: b.height})
 	}
-	s.buffers = nil
 	width, height := int32(w.width+0.5), int32(w.height+0.5)
 	w.g.gdkWindowMoveResize(s.gdkWindow, s.offsetX, s.offsetY, max(width, 1), max(height, 1))
 	s.regionWidth, s.regionHeight = 0, 0
 	s.updateRegions(w, width, height)
-	s.present(w)
 }
 
 // updateRegions sets where the pointer is the subsurface's: the whole content, except the strips GTK
@@ -565,7 +565,7 @@ func (s *waylandSurface) updateRegions(w *gtkWindow, width, height int32) {
 type wlBuffer struct {
 	s             *waylandSurface
 	id            uintptr
-	buffer        uintptr
+	buffer, pool  uintptr
 	mem           []byte
 	width, height int
 	stride        int
@@ -578,8 +578,9 @@ const wlShmArgb8888 = 0
 
 func (s *waylandSurface) newBuffer(width, height int) *wlBuffer {
 	c := s.s.c
-	stride := width * 4
-	size := stride * height
+	// Leave headroom for adjacent sizes without committing untouched pages.
+	size := width * height * 4
+	size += min(size/4, 4<<20)
 	name := []byte("viva\x00")
 	fd, _, errno := syscall.Syscall(sysMemfdCreate, uintptr(unsafe.Pointer(&name[0])), 0, 0)
 	if errno != 0 {
@@ -594,13 +595,22 @@ func (s *waylandSurface) newBuffer(width, height int) *wlBuffer {
 		return nil
 	}
 	pool := c.create(s.s.shm, 0, c.core["wl_shm_pool"], c.version(s.s.shm), 0, wlArg(fd), wlArg(uint32(size)))
-	b := &wlBuffer{s: s, mem: mem, width: width, height: height, stride: stride}
-	b.pending.Set(render.Scissor{Right: width, Bottom: height})
-	b.buffer = c.create(pool, 0, c.core["wl_buffer"], c.version(pool), 0, 0, wlArg(uint32(width)), wlArg(uint32(height)), wlArg(uint32(stride)), wlShmArgb8888)
-	c.destroy(pool, 1)
+	b := &wlBuffer{s: s, mem: mem, pool: pool}
 	b.id = wlRegister(b)
-	c.addListener(b.buffer, wlLists.buffer, b.id)
+	b.reshape(width, height)
 	return b
+}
+
+// Wayland buffer geometry is immutable, but a released pool can back a new view.
+func (b *wlBuffer) reshape(width, height int) {
+	c := b.s.s.c
+	if b.buffer != 0 {
+		c.destroy(b.buffer, 0)
+	}
+	b.width, b.height, b.stride = width, height, width*4
+	b.pending.Set(render.Scissor{Right: width, Bottom: height})
+	b.buffer = c.create(b.pool, 0, c.core["wl_buffer"], c.version(b.pool), 0, 0, wlArg(uint32(width)), wlArg(uint32(height)), wlArg(uint32(b.stride)), wlShmArgb8888)
+	c.addListener(b.buffer, wlLists.buffer, b.id)
 }
 
 func (b *wlBuffer) released() {
@@ -629,6 +639,10 @@ func (b *wlBuffer) free() {
 		b.s.s.c.destroy(b.buffer, 0)
 		b.buffer = 0
 	}
+	if b.pool != 0 {
+		b.s.s.c.destroy(b.pool, 1)
+		b.pool = 0
+	}
 	if b.mem != nil {
 		syscall.Munmap(b.mem)
 		b.mem = nil
@@ -639,12 +653,40 @@ func (b *wlBuffer) free() {
 // maxBuffers bounds the buffers a window may have in flight.
 const maxBuffers = 4
 
-// freeBuffer finds a buffer the compositor is done with, or makes one.
+// Prefer an exact view, then a reusable pool. Retire oversized mappings
+// after a large shrink so a small window does not pin its maximized footprint.
+func (s *waylandSurface) bufferSlot(width, height int) int {
+	size := width * height * 4
+	slot := -1
+	for i, b := range s.buffers {
+		if b.busy || b.dead {
+			continue
+		}
+		if b.width == width && b.height == height {
+			return i
+		}
+		if slot < 0 {
+			slot = i
+		}
+		if len(b.mem) >= size && len(b.mem) <= 2*size {
+			slot = i
+		}
+	}
+	return slot
+}
+
 func (s *waylandSurface) freeBuffer(width, height int) *wlBuffer {
-	for _, b := range s.buffers {
-		if !b.busy && !b.dead && b.width == width && b.height == height {
+	if i := s.bufferSlot(width, height); i >= 0 {
+		b := s.buffers[i]
+		if b.width == width && b.height == height {
 			return b
 		}
+		if size := width * height * 4; len(b.mem) >= size && len(b.mem) <= 2*size {
+			b.reshape(width, height)
+			return b
+		}
+		b.destroy()
+		s.buffers = append(s.buffers[:i], s.buffers[i+1:]...)
 	}
 	if len(s.buffers) >= maxBuffers {
 		return nil

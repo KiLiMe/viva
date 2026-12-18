@@ -666,12 +666,12 @@ func (w *gtkWindow) resize() {
 	if len(w.viewRects) > 0 {
 		w.layoutViews()
 	}
+	if w.wl != nil {
+		w.wl.resized(w)
+	}
 	if w.config.OnResize != nil {
 		frame, err := w.config.OnResize(platform.Size{Width: w.width, Height: w.height, Scale: w.scale})
 		w.present(frame, err)
-	}
-	if w.wl != nil {
-		w.wl.resized(w)
 	}
 	w.queuePaint()
 }
