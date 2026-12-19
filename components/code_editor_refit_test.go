@@ -56,3 +56,44 @@ func TestCodeEditorRefitMatchesFullLayout(t *testing.T) {
 		}
 	}
 }
+
+func TestRewrapMatchesFullLayout(t *testing.T) {
+	const value = "short\r\n中文 words 👩‍💻\n\n\tfoo\tbar\na\u200bb\né🇨🇳中文\nspace    \nlast\n"
+	reps := []CodeRepresentation{{Character: '\u200b', Label: "ZWSP"}}
+	for _, folds := range [][]CodeEditorFoldRange{nil, {{Header: 1, LastLine: 3}}} {
+		var live CodeEditor
+		for _, cols := range []int{100, 90, 4, 2, 8, 16, 1, 3, 7, 100} {
+			live.fitWithRepresentations(value, cols, true, 4, folds, reps)
+			live.measureIndents()
+			var fresh CodeEditor
+			fresh.fitWithRepresentations(value, cols, true, 4, folds, reps)
+			fresh.measureIndents()
+			if !slices.Equal(live.rows, fresh.rows) || !slices.Equal(live.shown, fresh.shown) || !slices.Equal(live.indents, fresh.indents) || live.widest != fresh.widest || live.lineCount != fresh.lineCount {
+				t.Fatalf("columns %d folds %v: incremental rows differ from full layout", cols, folds)
+			}
+		}
+	}
+}
+
+func TestRewrapAfterEdit(t *testing.T) {
+	var live CodeEditor
+	for _, value := range []string{"abc def\n中文\t👩‍💻 world\nlast", "abc def\nhello\t🇨🇳 中文\nlast", "abc def\n1234\t\t 👨‍👩‍👧‍👦 end\nlast"} {
+		for _, cols := range []int{3, 5, 7, 2, 3} {
+			live.fit(value, cols, true, 4)
+			var fresh CodeEditor
+			fresh.fit(value, cols, true, 4)
+			if len(live.rows) != len(fresh.rows) {
+				t.Fatalf("stale widths after edit at %d columns", cols)
+			}
+			for i, r := range live.rows {
+				want := fresh.rows[i]
+				// Incremental edits can leave holes in the expanded text table.
+				sameText := live.rowText(r) == fresh.rowText(want)
+				r.shown = want.shown
+				if r != want || !sameText {
+					t.Fatalf("row %d differs after edit", i)
+				}
+			}
+		}
+	}
+}

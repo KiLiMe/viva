@@ -228,6 +228,10 @@ type CodeEditorSnapshot struct {
 // The zero value is ready. It is not safe for concurrent use, and one CodeEditor
 // serves one editor.
 type CodeEditor struct {
+	// Only the clipped glyph labels keep their wider extent. Layout, input and
+	// scrollbars always use the live viewport. Cap extra work on very wide lines.
+	retainedColumns int
+
 	// The rows of text, for the geometry they were laid out at.
 	text      string
 	cols      int
@@ -246,6 +250,7 @@ type CodeEditor struct {
 	// refits; a full layout clears them once they are half of it.
 	deadShown   int
 	scratchRows []codeRow
+	wrapMetrics []byte
 	// rawIndents is each line's own indentation, -1 when blank, which indents
 	// resolves blank lines from.
 	rawIndents     []int
@@ -527,6 +532,11 @@ func (editor *CodeEditor) Paint(canvas *gfx.Canvas, theme gfx.Theme, bounds gfx.
 		paint.invisibleColor = theme.MutedForeground
 	}
 	paint.lastColumn = paint.firstColumn + cols + 8
+	if editor.wrap {
+		editor.retainedColumns = 0
+	} else {
+		editor.retainedColumns = max(cols, min(editor.retainedColumns, cols+128))
+	}
 	if snapshot.MatchBrackets && selectionStart == selectionEnd && len(selectionRanges) == 0 && !placeholder {
 		if open, closer, ok := text.MatchBracket(value, caret); ok {
 			paint.brackets, paint.bracketsOK = [2]int{open, closer}, true
@@ -978,6 +988,30 @@ func caretColor(requested, text gfx.Color) gfx.Color {
 	return requested
 }
 
+// Keep clipped labels stable without changing the viewport used for hit testing.
+func (paint *codePaint) labelEnd(row codeRow, inset float32) int {
+	end := paint.lastColumn
+	if paint.editor.wrap {
+		return end
+	}
+	if inset == 0 {
+		end = max(end, paint.firstColumn+paint.editor.retainedColumns+8)
+	}
+	if int(row.cells) <= end {
+		return end
+	}
+	// Stagger the switch to wider steps on the same alignment so only
+	// a fraction of the visible rows need new textures in one frame.
+	const narrow, wide = 8, 32
+	phase := int(row.line) * 13
+	boundary := paint.firstColumn + 64
+	step := wide
+	if end <= boundary+((phase-boundary)&(wide-1)) {
+		step = narrow
+	}
+	return end + ((phase - end) & (step - 1))
+}
+
 // row paints one row of the text: what goes behind it, the text, and the caret.
 func (paint *codePaint) row(index int, y float32) {
 	editor, canvas := paint.editor, paint.canvas
@@ -1082,8 +1116,9 @@ func (paint *codePaint) row(index int, y float32) {
 	shown := editor.rowText(row)
 	highlight := paint.lineRuns(row)
 	paint.representationBlobs(row, y, left, highlight)
+	labelEnd := paint.labelEnd(row, inset)
 	spec := gridRunSpec{
-		tabWidth: editor.tabWidth, firstColumn: paint.firstColumn, lastColumn: paint.lastColumn,
+		tabWidth: editor.tabWidth, firstColumn: paint.firstColumn, lastColumn: labelEnd,
 		representations: editor.reps, representationColor: paint.invisibleColor,
 		foreground: paint.foreground, background: paint.background, disabled: editor.disabled,
 		highlight: highlight, highlightBase: rowStart - int(row.lineStart),

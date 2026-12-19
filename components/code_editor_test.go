@@ -1510,3 +1510,59 @@ func BenchmarkCodeEditorYAtOffset(b *testing.B) {
 		f.editor.SetScrollY(y)
 	}
 }
+
+func TestCodeEditorResizeStaggersLongRowLabels(t *testing.T) {
+	f := newCodeFixture(strings.Repeat(strings.Repeat("x", 512)+"\n", 8))
+	f.bounds.Height = 400
+	var previous [8]int
+	for cols := 32; cols <= 144; cols++ {
+		f.bounds.Width = f.widthFor(cols)
+		f.paint()
+		rows, changed := 0, 0
+		for _, label := range f.canvas.Texts() {
+			if label.RunCount == 0 {
+				continue
+			}
+			n := len(label.Value)
+			if n < cols || n > cols+40 {
+				t.Fatalf("%d cells cover %d columns", n, cols)
+			}
+			if n != previous[rows] {
+				changed++
+			}
+			previous[rows] = n
+			rows++
+		}
+		if rows != 8 || cols > 32 && changed > 1 {
+			t.Fatalf("width %d: changed %d of %d rows", cols, changed, rows)
+		}
+	}
+}
+
+func TestCodeEditorResizeRetainsClippedLabels(t *testing.T) {
+	f := newCodeFixture(strings.Repeat(strings.Repeat("x", 512)+"\n", 8))
+	f.bounds.Height = 400
+	var widths [8]int
+	for _, cols := range []int{155, 105, 48, 86, 144, 155, 300, 32} {
+		f.bounds.Width = f.widthFor(cols)
+		f.paint()
+		rows := 0
+		for _, label := range f.canvas.Texts() {
+			if label.RunCount == 0 {
+				continue
+			}
+			n := len(label.Value)
+			if n < cols || n > cols+128+40 {
+				t.Fatalf("%d cells cover %d columns", n, cols)
+			}
+			if cols >= 48 && cols <= 155 && widths[rows] != 0 && widths[rows] != n {
+				t.Fatalf("row %d changed from %d to %d cells at %d columns", rows, widths[rows], n, cols)
+			}
+			widths[rows] = n
+			rows++
+		}
+		if rows != len(widths) {
+			t.Fatalf("got %d visible rows", rows)
+		}
+	}
+}

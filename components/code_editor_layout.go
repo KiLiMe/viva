@@ -171,10 +171,20 @@ func (editor *CodeEditor) fitWithFolds(value string, cols int, wrap bool, tabWid
 }
 
 func (editor *CodeEditor) fitWithRepresentations(value string, cols int, wrap bool, tabWidth int, folds []CodeEditorFoldRange, reps []CodeRepresentation) {
-	if editor.fitted && editor.cols == cols && editor.wrap == wrap && editor.tabWidth == tabWidth && slices.Equal(editor.foldInput, folds) && slices.Equal(editor.reps, reps) {
-		if editor.text == value || editor.refit(value) {
-			return
-		}
+	// An unwrapped row ends at the newline regardless of the viewport. Keep
+	// the column count current for SoftWrapOffsets without rebuilding the index.
+	if !wrap && !editor.wrap {
+		editor.cols = cols
+	}
+	sameGrid := editor.fitted && editor.wrap == wrap && editor.tabWidth == tabWidth && slices.Equal(editor.foldInput, folds) && slices.Equal(editor.reps, reps)
+	if sameGrid && editor.cols == cols && (editor.text == value || editor.refit(value)) {
+		return
+	}
+	widthOnly := sameGrid && wrap && editor.cols != cols && editor.text == value
+	// With no folds or soft breaks the widest row proves every line still fits.
+	if widthOnly && len(editor.folds) == 0 && len(editor.rows) == editor.lineCount && editor.widest <= cols {
+		editor.cols = cols
+		return
 	}
 	if s := editor.shaping; s != nil {
 		// A refit invalidates row geometry, not the caret the viewport last
@@ -185,6 +195,11 @@ func (editor *CodeEditor) fitWithRepresentations(value string, cols int, wrap bo
 		editor.goalActive = false
 	}
 	editor.fitted, editor.cols, editor.wrap, editor.tabWidth, editor.text = true, cols, wrap, tabWidth, value
+	if widthOnly {
+		editor.rewrap()
+		return
+	}
+	editor.wrapMetrics = nil
 	editor.foldInput = append(editor.foldInput[:0], folds...)
 	editor.reps = append(editor.reps[:0], reps...)
 	editor.folds = editor.folds[:0]
@@ -237,6 +252,36 @@ func (editor *CodeEditor) fitWithRepresentations(value string, cols int, wrap bo
 	editor.runLine = -1
 }
 
+// rewrap reuses the previous index for line boundaries and cell counts.
+// A line occupying one row still fits if its measured width fits. Lines
+// split across rows must be measured from their original start, since a
+// word moved at a break can change every subsequent break in the line.
+func (editor *CodeEditor) rewrap() {
+	// Bound the extra storage on huge files. Only width changes reuse these
+	// measurements, so typing never builds or clears a document-sized table.
+	if editor.wrapMetrics == nil && len(editor.text) <= 4<<20 {
+		editor.wrapMetrics = make([]byte, len(editor.text))
+	}
+	previous := editor.rows
+	editor.rows, editor.scratchRows = editor.scratchRows[:0], previous[:0]
+	editor.shown = editor.shown[:0]
+	editor.deadShown, editor.widest, editor.runLine = 0, 0, -1
+	for i := 0; i < len(previous); {
+		first := previous[i]
+		end := i + 1
+		for end < len(previous) && previous[end].line == first.line {
+			end++
+		}
+		if end == i+1 && int(first.cells) <= editor.cols && first.shown < 0 {
+			editor.rows = append(editor.rows, first)
+			editor.widest = max(editor.widest, int(first.cells))
+		} else {
+			editor.appendLine(editor.text, int(first.lineStart), int(previous[end-1].end), int(first.line))
+		}
+		i = end
+	}
+}
+
 // refit lays out again only the logical lines an edit touched, when the text is
 // all that changed: the rows before them stand, and the rows after them move by
 // the bytes and lines the edit added. It reports false when the text needs a full
@@ -273,6 +318,7 @@ func (editor *CodeEditor) refit(value string) bool {
 
 	// The new lines are laid out after the rows, then moved into place.
 	editor.text = value
+	editor.wrapMetrics = nil
 	tail := len(editor.rows)
 	for start := from; ; line++ {
 		end := newTo
@@ -381,6 +427,16 @@ func (editor *CodeEditor) SoftWrapOffsets(dst []int) []int {
 	return dst
 }
 
+// Cache a cluster's byte length and cell width in two nibbles. Tabs depend
+// on column and oversized clusters cannot be represented without truncation.
+func (editor *CodeEditor) measureWrapCluster(value string, at, column int) (int, int) {
+	next, width := editor.gridCluster(value, at, column)
+	if editor.wrapMetrics != nil && value[at] != '\t' && next-at < 16 && width < 16 {
+		editor.wrapMetrics[at] = byte((next-at)<<4 | width)
+	}
+	return next, width
+}
+
 // appendLine appends the rows of the line value[start:end]. A soft wrap breaks
 // before the word that does not fit, or inside it when it is longer than a row;
 // the spaces that end a row hang past its right edge instead of wrapping.
@@ -393,7 +449,13 @@ func (editor *CodeEditor) appendLine(value string, start, end, line int) {
 	wordStart, wordColumn := -1, 0
 	previousSpace := false
 	for at := start; at < end; {
-		next, width := editor.gridCluster(value[:end], at, column)
+		var next, width int
+		if m := editor.wrapMetrics; m != nil && m[at] != 0 {
+			packed := m[at]
+			next, width = at+int(packed>>4), int(packed&15)
+		} else {
+			next, width = editor.measureWrapCluster(value[:end], at, column)
+		}
 		space := value[at] == ' ' || value[at] == '\t'
 		if !space && previousSpace {
 			wordStart, wordColumn = at, column
