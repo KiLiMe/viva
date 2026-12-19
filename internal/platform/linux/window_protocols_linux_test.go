@@ -12,7 +12,15 @@ import (
 )
 
 func openWindow(config platform.Config) (*window, error) {
-	return (&linuxApplication{}).openWindow(config)
+	win, err := (&linuxApplication{}).createWindow(config)
+	if err != nil {
+		return nil, err
+	}
+	if err := win.mapWindow(); err != nil {
+		win.close()
+		return nil, err
+	}
+	return win, nil
 }
 
 // windowProperty reads a property of the window as raw bytes and its format.
