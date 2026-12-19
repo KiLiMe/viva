@@ -35,7 +35,12 @@ func (c *Canvas) Resize(width, height int) {
 	width, height = max(width, 0), max(height, 0)
 	need := width * height * 4
 	switch {
-	case cap(c.Pix) < need || cap(c.Pix) > 4*need && cap(c.Pix) > 1<<16:
+	case cap(c.Pix) > 0 && cap(c.Pix) < need:
+		// A growing window needs a little more storage on every configure.
+		// Bound the slack so large surfaces don't retain another frame's worth.
+		extra := min(need/4, 4<<20, int(^uint(0)>>1)-need)
+		c.Pix = make([]byte, need, need+extra)
+	case cap(c.Pix) == 0 || cap(c.Pix) > 4*need && cap(c.Pix) > 1<<16:
 		c.Pix = make([]byte, need)
 	default:
 		c.Pix = c.Pix[:need]

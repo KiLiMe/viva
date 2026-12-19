@@ -282,3 +282,18 @@ func TestAHoleInALayerWithNothingElseStillErases(t *testing.T) {
 		t.Fatalf("hole pixels %v and %v", at(c, 1, 1), at(c, 3, 3))
 	}
 }
+
+func TestCanvasResizeReservesBoundedGrowth(t *testing.T) {
+	c := NewCanvas(800, 600)
+	c.Resize(801, 600)
+	first := &c.Pix[0]
+	c.Pix[0] = 255
+	c.Resize(802, 601)
+	if &c.Pix[0] != first || c.Pix[0] != 0 || len(c.Pix) != 802*601*4 || c.Stride != 802*4 {
+		t.Fatal("growing window did not reuse and clear its canvas")
+	}
+	c.Resize(64, 64)
+	if cap(c.Pix) != 64*64*4 {
+		t.Fatal("shrinking window retained oversized canvas")
+	}
+}
