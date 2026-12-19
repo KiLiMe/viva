@@ -647,7 +647,7 @@ func (editor *CodeEditor) Paint(canvas *gfx.Canvas, theme gfx.Theme, bounds gfx.
 			// there.
 			TextBounds: content, TextSize: size, TextColor: gfx.Color{}, HideNativeOverlays: true, Placement: editor,
 		}
-		canvas.HitWithOptions(snapshot.ID, content, snapshot.Label, options)
+		canvas.HitWithOptions(snapshot.ID, bounds, snapshot.Label, options)
 	}
 	if markerLane > 0 && len(snapshot.GutterMarkers) != 0 {
 		canvas.Clip(bounds)

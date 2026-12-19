@@ -53,8 +53,8 @@ func TestCodeEditorUsesTextCursorOnlyInContentAndHandInGutters(t *testing.T) {
 			foldHit = hit
 		}
 	}
-	if textHit == nil || textHit.Cursor != gfx.PointerCursorText || textHit.Bounds != fixture.editor.content {
-		t.Fatalf("text hit = %+v, content = %+v", textHit, fixture.editor.content)
+	if textHit == nil || textHit.Cursor != gfx.PointerCursorText || textHit.Bounds != fixture.bounds {
+		t.Fatalf("text hit = %+v, bounds = %+v", textHit, fixture.bounds)
 	}
 	if markerHit == nil || markerHit.Cursor != gfx.PointerCursorHand {
 		t.Fatalf("marker hit = %+v, want hand cursor", markerHit)
