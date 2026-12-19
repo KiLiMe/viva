@@ -797,7 +797,12 @@ func (state *linuxWindowState) nextEvent() unsafe.Pointer {
 	case xcbMotionNotify:
 		return state.coalesceMotions(event)
 	case xcbConfigureNotify:
-		return state.coalesceConfigures(event)
+		return state.coalesceConfigures(event, nil)
+	case xcbExpose:
+		if e := (*xcbExposeEvent)(event); !state.hidden && e.Window == state.win.id && e.Count == 0 {
+			return state.coalesceConfigures(nil, event)
+		}
+		return event
 	default:
 		return event
 	}
@@ -829,12 +834,17 @@ func (state *linuxWindowState) coalesceMotions(event unsafe.Pointer) unsafe.Poin
 	return event
 }
 
-func (state *linuxWindowState) coalesceConfigures(event unsafe.Pointer) unsafe.Pointer {
+// Damage may precede a resize. Keep one completed exposure until we know
+// whether a queued configure will repaint the window at its new size.
+func (state *linuxWindowState) coalesceConfigures(event, heldExpose unsafe.Pointer) unsafe.Pointer {
 	configure := (*xcbConfigureEvent)(event)
 	var heldSync unsafe.Pointer
-	var heldExpose unsafe.Pointer
 	var heldPointers []unsafe.Pointer
 	finish := func(boundary unsafe.Pointer) unsafe.Pointer {
+		if event == nil {
+			state.holdEvents(heldSync, boundary)
+			return heldExpose
+		}
 		if len(heldPointers) == 0 {
 			state.holdEvents(heldExpose, heldSync, boundary)
 		} else {
@@ -854,13 +864,17 @@ func (state *linuxWindowState) coalesceConfigures(event unsafe.Pointer) unsafe.P
 		switch (*xcbGenericEvent)(next).ResponseType & 0x7f {
 		case xcbConfigureNotify:
 			newer := (*xcbConfigureEvent)(next)
-			if newer.Window != configure.Window {
+			if (configure == nil && newer.Window != state.win.id) || (configure != nil && newer.Window != configure.Window) {
 				return finish(next)
 			}
 			if heldSync != nil {
 				state.win.protocolMessage((*xcbClientEvent)(heldSync))
 				state.win.api.free(heldSync)
 				heldSync = nil
+			}
+			if configure == nil {
+				event, configure = next, newer
+				continue
 			}
 			// Only stale positions are obsolete. Enter and Leave change hover
 			// state that no later motion necessarily restores, so they replay
@@ -879,6 +893,9 @@ func (state *linuxWindowState) coalesceConfigures(event unsafe.Pointer) unsafe.P
 			state.win.api.free(next)
 		case xcbExpose:
 			expose := (*xcbExposeEvent)(next)
+			if heldExpose != nil && expose.Count != 0 && (*xcbExposeEvent)(heldExpose).Count == 0 {
+				return finish(next)
+			}
 			if expose.Window == state.win.id {
 				if state.hidden {
 					state.win.api.free(next)
@@ -906,6 +923,9 @@ func (state *linuxWindowState) coalesceConfigures(event unsafe.Pointer) unsafe.P
 			}
 			return finish(next)
 		case xcbMotionNotify, xcbEnterNotify, xcbLeaveNotify:
+			if configure == nil {
+				return finish(next)
+			}
 			input := (*xcbInputEvent)(next)
 			if input.Event == state.win.id {
 				heldPointers = append(heldPointers, next)

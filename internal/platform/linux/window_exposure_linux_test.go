@@ -106,3 +106,70 @@ func TestResizeCoversOnlyQueuedExposure(t *testing.T) {
 		t.Fatalf("later exposure was lost: %v", r.calls)
 	}
 }
+
+func TestExposureBeforeQueuedResizePresentsOnce(t *testing.T) {
+	for _, resize := range []bool{false, true} {
+		r := &fakeWindowRenderer{deviceWidth: 800, deviceHeight: 600}
+		expose := xcbExposeEvent{ResponseType: xcbExpose, Window: 9}
+		second := expose
+		sync := xcbClientEvent{ResponseType: xcbClientMessage, Window: 9, Type: 10, Format: 32}
+		sync.Data[0], sync.Data[8] = 11, 42
+		cfg := xcbConfigureEvent{ResponseType: xcbConfigureNotify, Window: 9, Width: 900, Height: 600}
+		input := xcbGenericEvent{ResponseType: xcbButtonPress}
+		queue := []unsafe.Pointer{unsafe.Pointer(&expose), unsafe.Pointer(&second), unsafe.Pointer(&sync)}
+		if resize {
+			queue = append(queue, unsafe.Pointer(&cfg))
+		}
+		queue = append(queue, unsafe.Pointer(&input))
+		wantFree := len(queue)
+		freed := 0
+		win := &window{
+			id: 9, width: 800, height: 600,
+			wmProtocols: 10, syncRequestAtom: 11, syncCounter: &syncCounter{id: 1},
+			api: &xcbAPI{
+				free: func(unsafe.Pointer) { freed++ },
+				pollForEvent: func(uintptr) unsafe.Pointer {
+					if len(queue) == 0 {
+						return nil
+					}
+					e := queue[0]
+					queue = queue[1:]
+					return e
+				},
+			},
+		}
+		state := &linuxWindowState{win: win, renderer: r}
+		for {
+			e := state.nextEvent()
+			if e == nil {
+				t.Fatal("lost input boundary")
+			}
+			if e == unsafe.Pointer(&input) {
+				win.api.free(e)
+				break
+			}
+			switch e {
+			case unsafe.Pointer(&cfg):
+				if !win.syncPending.pending {
+					t.Fatal("missing resize sync")
+				}
+				win.width = 900
+				if err := state.resized(); err != nil {
+					t.Fatal(err)
+				}
+			case unsafe.Pointer(&sync):
+				if !state.exposed {
+					t.Fatal("unpaired sync overtook exposure")
+				}
+			default:
+				if _, err := state.handleEvent(e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			win.api.free(e)
+		}
+		if r.count("present") != 1 || freed != wantFree || !state.exposed {
+			t.Fatalf("resize=%v calls=%v freed=%d/%d", resize, r.calls, freed, wantFree)
+		}
+	}
+}
