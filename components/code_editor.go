@@ -1082,8 +1082,20 @@ func (paint *codePaint) row(index int, y float32) {
 	shown := editor.rowText(row)
 	highlight := paint.lineRuns(row)
 	paint.representationBlobs(row, y, left, highlight)
+	// The content clip hides extra cells. Keep grid labels stable across small
+	// width changes and stagger their right edges so long lines do not all
+	// need new glyph textures on the same frame.
+	labelEnd := paint.lastColumn
+	if !editor.wrap && int(row.cells) > labelEnd {
+		// Limit overdraw in narrow panes to a fraction of the viewport.
+		step := 32
+		if editor.content.Width < 64*paint.cellWidth {
+			step = 8
+		}
+		labelEnd += (int(row.line) - labelEnd) & (step - 1)
+	}
 	spec := gridRunSpec{
-		tabWidth: editor.tabWidth, firstColumn: paint.firstColumn, lastColumn: paint.lastColumn,
+		tabWidth: editor.tabWidth, firstColumn: paint.firstColumn, lastColumn: labelEnd,
 		representations: editor.reps, representationColor: paint.invisibleColor,
 		foreground: paint.foreground, background: paint.background, disabled: editor.disabled,
 		highlight: highlight, highlightBase: rowStart - int(row.lineStart),

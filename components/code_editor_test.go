@@ -1510,3 +1510,31 @@ func BenchmarkCodeEditorYAtOffset(b *testing.B) {
 		f.editor.SetScrollY(y)
 	}
 }
+
+func TestCodeEditorResizeStaggersLongRowLabels(t *testing.T) {
+	f := newCodeFixture(strings.Repeat(strings.Repeat("x", 512)+"\n", 8))
+	f.bounds.Height = 400
+	var previous [8]int
+	for cols := 80; cols <= 144; cols++ {
+		f.bounds.Width = f.widthFor(cols)
+		f.paint()
+		rows, changed := 0, 0
+		for _, label := range f.canvas.Texts() {
+			if label.RunCount == 0 {
+				continue
+			}
+			n := len(label.Value)
+			if n < cols || n > cols+40 {
+				t.Fatalf("%d cells cover %d columns", n, cols)
+			}
+			if n != previous[rows] {
+				changed++
+			}
+			previous[rows] = n
+			rows++
+		}
+		if rows != 8 || cols > 80 && changed > 1 {
+			t.Fatalf("width %d: changed %d of %d rows", cols, changed, rows)
+		}
+	}
+}
