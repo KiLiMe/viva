@@ -408,3 +408,55 @@ func TestTheEngineReportsTheFontsBoxDrawingStrokes(t *testing.T) {
 		t.Errorf("heavy line %v at size 26, %v at size 13, want it to follow the size", at26.HeavyRule, cell.HeavyRule)
 	}
 }
+
+func TestGridTilesMatchColdDrawing(t *testing.T) {
+	s, err := newTextServices()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	for _, lcd := range []bool{false, true} {
+		for _, scale := range []float32{1, 1.25, 1.5, 1.75, 2} {
+			for _, skip := range []int{0, 3, 17} {
+				l := platform.TextLabel{Mono: true, FontSize: 14, CellWidth: 7.5}
+				col := int32(0)
+				for i, v := range []string{"你", "好", "世", "界", "abc", "你", "好", "🙂", "é", "你", "！"} {
+					n := int32(2)
+					if v == "abc" {
+						n = 3
+					}
+					l.Value += v
+					l.Runs = append(l.Runs, gfx.TextRun{Column: col, Cells: n, Bytes: int32(len(v)), Color: gfx.RGB(80, 155, 220), Italic: i == 3, Ligatures: v == "abc"})
+					col += n
+				}
+				for pass := 0; pass < 3; pass++ {
+					if pass == 1 {
+						l.Runs[1].Color = gfx.RGB(250, 10, 30)
+					}
+					if pass == 2 {
+						l.FontSize = 15
+					}
+					cached := s.tiles
+					s.tiles = gridTiles{}
+					s.spans = nil
+					want, err := s.draw(l, scale, skip, 167, 32, lcd)
+					if err != nil {
+						t.Fatal(err)
+					}
+					spans := fmt.Sprint(s.spans)
+					if pass != 0 {
+						s.tiles = cached
+					}
+					s.spans = nil
+					got, err := s.draw(l, scale, skip, 167, 32, lcd)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(s.tiles.entries) == 0 || !bytes.Equal(want, got) || fmt.Sprint(s.spans) != spans {
+						t.Fatalf("scale %g lcd %v skip %d pass %d", scale, lcd, skip, pass)
+					}
+				}
+			}
+		}
+	}
+}

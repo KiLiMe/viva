@@ -35,6 +35,7 @@ type textServices struct {
 	// spans are the colors of the last LCD grid label rasterized, valid until the next call.
 	spans []vulkan.ColorSpan
 
+	tiles    gridTiles
 	owner    platform.GridOwner // which run owns which column of a grid label
 	ink      []platform.GridInk // how far each run's glyphs reach past its cells
 	inkCache map[inkKey]platform.GridInk
@@ -572,6 +573,8 @@ func (services *textServices) draw(label platform.TextLabel, scale float32, skip
 	if !platform.ValidFontSize(label.FontSize) || scale <= 0 || math.IsNaN(float64(scale)) || math.IsInf(float64(scale), 0) {
 		return nil, fmt.Errorf("linux: invalid label font size or scale")
 	}
+	clear(services.tiles.pending)
+	services.tiles.pending = services.tiles.pending[:0]
 	pixels := make([]byte, width*height*4)
 	// Color glyphs can carry ink even when Pango's foreground is transparent.
 	// A run can supply its own color independently of this foreground.
@@ -638,6 +641,7 @@ func (services *textServices) draw(label platform.TextLabel, scale float32, skip
 		return nil, fmt.Errorf("linux: Cairo text drawing failed with status %d", status)
 	}
 	services.surfaceFlush(surface)
+	services.tiles.finish(pixels, width*4)
 	runtime.KeepAlive(pixels)
 	if lcd {
 		for index := 0; index+3 < len(pixels); index += 4 {
@@ -697,6 +701,7 @@ func (services *textServices) drawRuns(context uintptr, label platform.TextLabel
 		return err
 	}
 	baseline := float64(platform.TextBaseline(label, height, scale))
+	cache := cacheableGrid(label.Runs, pitch, height)
 	columns := services.ownedColumns(label, family, scale, pitch, skip+width)
 	shownLeft, shownRight := float64(skip), float64(skip+width)
 	offset := 0
@@ -718,6 +723,20 @@ func (services *textServices) drawRuns(context uintptr, label platform.TextLabel
 		if min(float64(owned.From), left) >= shownRight || max(float64(owned.To), left+span) <= shownLeft {
 			continue // the run is outside the window of the line
 		}
+		from, to := min(max(owned.From-skip, 0), width), min(max(owned.To-skip, 0), width)
+		if lcd && run.Cells > 0 && piece != "" && to > from {
+			services.addSpan(from, to, [4]float32{run.Color.Red, run.Color.Green, run.Color.Blue, run.Color.Alpha})
+		}
+		if cache && to > from && to-from <= 128 && len(piece) <= 32 && piece != "" {
+			key := tileKey{
+				family: family, value: piece, fonts: services.appliedFonts,
+				size: label.FontSize * scale, run: run, origin: left - float64(skip+from),
+				span: span, width: to - from, height: height, baseline: int(baseline), lcd: lcd,
+			}
+			if services.tiles.lookup(key, from) {
+				continue
+			}
+		}
 		services.cairoSave(context)
 		services.cairoRectangle(context, float64(owned.From), 0, float64(owned.To-owned.From), float64(height))
 		services.cairoClip(context)
@@ -729,9 +748,6 @@ func (services *textServices) drawRuns(context uintptr, label platform.TextLabel
 			}
 		}
 		source()
-		if from, to := min(max(owned.From-skip, 0), width), min(max(owned.To-skip, 0), width); lcd && run.Cells > 0 && piece != "" && to > from {
-			services.addSpan(from, to, [4]float32{run.Color.Red, run.Color.Green, run.Color.Blue, run.Color.Alpha})
-		}
 		metrics := baseMetrics
 		if run.Ligatures && piece != "" {
 			// Shape the run as one line and scale it to the cells it spans, so

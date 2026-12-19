@@ -250,6 +250,7 @@ type CodeEditor struct {
 	// refits; a full layout clears them once they are half of it.
 	deadShown   int
 	scratchRows []codeRow
+	wrapMetrics []byte
 	// rawIndents is each line's own indentation, -1 when blank, which indents
 	// resolves blank lines from.
 	rawIndents     []int
