@@ -9,9 +9,11 @@ type Stats struct {
 	Presents, Rebuilds, Partials, Textures uint64
 }
 
-// PresentFull presents the retained swapchain image again. Vulkan keeps the
-// frame it last presented, so this is the same as Present.
-func (renderer *Renderer) PresentFull() error { return renderer.Present() }
+// PresentFull restores pixels lost when the window is uncovered.
+func (renderer *Renderer) PresentFull() error {
+	renderer.completeBeforePresent = true
+	return renderer.Present()
+}
 
 // ForgetSurfaceCapabilities drops surface capabilities read for a configure event
 // that did not resize.

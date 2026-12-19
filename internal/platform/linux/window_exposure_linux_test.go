@@ -85,3 +85,24 @@ func TestExposureDoesNotPaintHiddenOrForeignWindow(t *testing.T) {
 		t.Fatal("painted a hidden or unrelated window", r.calls)
 	}
 }
+
+func TestResizeCoversOnlyQueuedExposure(t *testing.T) {
+	r := &fakeWindowRenderer{deviceWidth: 800, deviceHeight: 600}
+	win := &window{id: 9, width: 1100, height: 760, api: &xcbAPI{free: func(unsafe.Pointer) {}}}
+	state := &linuxWindowState{win: win, renderer: r}
+	expose := xcbExposeEvent{ResponseType: xcbExpose, Window: 9}
+	boundary := xcbGenericEvent{ResponseType: xcbButtonPress}
+	state.holdEvents(unsafe.Pointer(&expose), unsafe.Pointer(&boundary))
+	if err := state.resized(); err != nil {
+		t.Fatal(err)
+	}
+	if state.takeHeld() != unsafe.Pointer(&boundary) || !state.exposed {
+		t.Fatal("resize left a redundant exposure or lost the input boundary")
+	}
+	if _, err := state.handleEvent(unsafe.Pointer(&expose)); err != nil {
+		t.Fatal(err)
+	}
+	if r.count("present") != 2 {
+		t.Fatalf("later exposure was lost: %v", r.calls)
+	}
+}

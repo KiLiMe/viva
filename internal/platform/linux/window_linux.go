@@ -1564,6 +1564,14 @@ func (state *linuxWindowState) resized() error {
 	if err := renderer.present(); err != nil {
 		return err
 	}
+	// The full frame covers damage read ahead with this configure. Do not
+	// consume a later exposure from the socket or cross an input boundary.
+	if willResizeSwapchain && state.held != nil && (*xcbGenericEvent)(state.held).ResponseType&0x7f == xcbExpose {
+		if e := (*xcbExposeEvent)(state.held); e.Window == win.id && e.Count == 0 {
+			win.api.free(state.takeHeld())
+			state.exposed = true
+		}
+	}
 	state.resizeEvents++
 	return nil
 }

@@ -380,6 +380,8 @@ type vulkanAPI struct {
 }
 
 type Renderer struct {
+	// The first image at a new size must be complete before X11 can expose it.
+	completeBeforePresent                      bool
 	api                                        *vulkanAPI
 	instance, surface, physical, device, queue uintptr
 	swapchain, renderPass, commandPool         uintptr
@@ -770,6 +772,7 @@ func (renderer *Renderer) createSwapchain() (err error) {
 		return err
 	}
 	renderer.width, renderer.height, renderer.format = extent.Width, extent.Height, selected.Format
+	renderer.completeBeforePresent = true
 	renderer.swapchainSuboptimal = false
 	renderer.swapchainSuboptimalRebuilt = false
 	return nil
@@ -814,9 +817,7 @@ func (renderer *Renderer) createCommands(images uint32) error {
 }
 
 // createScenePipelines builds the rectangle and text pipelines for the render
-// pass, uploads the label textures and records the commands of every target
-// image: everything a window and an offscreen target share after their images
-// exist.
+// pass and uploads the label textures shared by the target images.
 func (renderer *Renderer) createScenePipelines(extent vkExtent2D) error {
 	if err := renderer.scene.createPipeline(renderer); err != nil {
 		return err
@@ -832,7 +833,11 @@ func (renderer *Renderer) createScenePipelines(extent vkExtent2D) error {
 	if err := renderer.text.upload(renderer, renderer.pixelScale(), renderer.textViewport(extent.Width, extent.Height)); err != nil {
 		return err
 	}
-	return renderer.recordCommands(extent)
+	// During a live resize most swapchain images are discarded without ever
+	// being acquired. Both presentation and offscreen readback call ensureRecorded.
+	renderer.recordExtent = extent
+	renderer.invalidateCommands()
+	return nil
 }
 
 // recordCommands makes every target image's commands stale and records them at
@@ -1057,6 +1062,15 @@ func (renderer *Renderer) presentOnce() (bool, error) {
 	scratch.submit = vkSubmitInfo{SType: vkStructureSubmitInfo, WaitCount: 1, Waits: &renderer.imageAvailable, WaitStages: &scratch.waitStage, CommandCount: 1, Commands: &scratch.command, SignalCount: 1, Signals: &renderer.renderFinished}
 	if err := vkCheck(renderer.api.queueSubmit(renderer.queue, 1, &scratch.submit, renderer.fence), "submit clear command"); err != nil {
 		return false, err
+	}
+	// Queue submission is asynchronous. Keep a resize or exposure from
+	// handing a partially drawn image to the window manager. Normal frames
+	// keep their semaphore-only presentation path.
+	if renderer.completeBeforePresent {
+		if err := vkCheck(renderer.api.waitForFences(renderer.device, 1, &renderer.fence, 1, math.MaxUint64), "wait for restored frame"); err != nil {
+			return false, err
+		}
+		renderer.completeBeforePresent = false
 	}
 	scratch.present = vkPresentInfo{SType: vkStructurePresentInfo, WaitCount: 1, Waits: &renderer.renderFinished, SwapCount: 1, Swapchains: &renderer.swapchain, Indices: &scratch.image}
 	status = renderer.api.queuePresent(renderer.queue, &scratch.present)
