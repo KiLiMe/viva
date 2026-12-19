@@ -22,22 +22,24 @@ type gtkLibrary struct {
 	err       error
 
 	// GLib and GObject.
-	signalConnect         func(instance uintptr, signal *byte, handler, data, destroy uintptr, flags int32) uint64
-	signalDisc            func(instance uintptr, id uint64)
-	idleAdd               func(function, data uintptr) uint32
-	idleAddFull           func(priority int32, function, data, destroy uintptr) uint32
-	sourceFind            func(context uintptr, id uint32) uintptr
-	timeoutAdd            func(interval uint32, function, data uintptr) uint32
-	sourceRemove          func(id uint32) int32
-	gFree                 func(pointer uintptr)
-	objectUnref           func(object uintptr)
-	objectRef             func(object uintptr) uintptr
-	setPrgname            func(name *byte)
-	typeName              func(gtype uintptr) uintptr
-	slistFree             func(list uintptr)
-	attrListUnref         func(list uintptr)
-	attrListGetAttributes func(list uintptr) uintptr
-	unixFDAdd             func(fd int32, condition uint32, function, data uintptr) uint32
+	signalConnect       func(instance uintptr, signal *byte, handler, data, destroy uintptr, flags int32) uint64
+	signalDisc          func(instance uintptr, id uint64)
+	idleAdd             func(function, data uintptr) uint32
+	idleAddFull         func(priority int32, function, data, destroy uintptr) uint32
+	sourceFind          func(context uintptr, id uint32) uintptr
+	timeoutAdd          func(interval uint32, function, data uintptr) uint32
+	sourceRemove        func(id uint32) int32
+	gFree               func(pointer uintptr)
+	objectUnref         func(object uintptr)
+	objectRef           func(object uintptr) uintptr
+	setPrgname          func(name *byte)
+	typeName            func(gtype uintptr) uintptr
+	attrListUnref       func(list uintptr)
+	attrListIterator    func(list uintptr) uintptr
+	attrIteratorGet     func(iterator uintptr, kind int32) uintptr
+	attrIteratorNext    func(iterator uintptr) int32
+	attrIteratorDestroy func(iterator uintptr)
+	unixFDAdd           func(fd int32, condition uint32, function, data uintptr) uint32
 
 	// GTK: application and windows.
 	initCheck            func(argc *int32, argv uintptr) int32
@@ -351,9 +353,11 @@ func (g *gtkLibrary) bindAll() {
 	b(&g.objectRef, "g_object_ref")
 	b(&g.setPrgname, "g_set_prgname")
 	b(&g.typeName, "g_type_name")
-	b(&g.slistFree, "g_slist_free")
 	b(&g.attrListUnref, "pango_attr_list_unref")
-	b(&g.attrListGetAttributes, "pango_attr_list_get_attributes")
+	b(&g.attrListIterator, "pango_attr_list_get_iterator")
+	b(&g.attrIteratorGet, "pango_attr_iterator_get")
+	b(&g.attrIteratorNext, "pango_attr_iterator_next")
+	b(&g.attrIteratorDestroy, "pango_attr_iterator_destroy")
 	b(&g.unixFDAdd, "g_unix_fd_add")
 
 	b(&g.initCheck, "gtk_init_check")
