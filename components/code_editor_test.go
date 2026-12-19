@@ -34,6 +34,36 @@ func (f *codeFixture) paint() {
 	f.editor.Paint(&f.canvas, f.theme, f.bounds, f.snapshot)
 }
 
+func TestCodeEditorUsesTextCursorOnlyInContentAndHandInGutters(t *testing.T) {
+	fixture := newCodeFixture("first\nsecond")
+	fixture.snapshot.LineNumbers = true
+	fixture.snapshot.MarkerGutter = true
+	fixture.snapshot.GutterMarkers = []CodeEditorGutterMarker{{Line: 0, ID: gfx.Item(20), Color: gfx.RGB(20, 80, 160)}}
+	fixture.snapshot.FoldMarkers = []CodeEditorFoldMarker{{Line: 0, ID: gfx.Item(21)}}
+	fixture.paint()
+	var textHit, markerHit, foldHit *gfx.Hit
+	for i := range fixture.canvas.Hits() {
+		hit := &fixture.canvas.Hits()[i]
+		switch hit.ID {
+		case fixture.snapshot.ID:
+			textHit = hit
+		case gfx.Item(20):
+			markerHit = hit
+		case gfx.Item(21):
+			foldHit = hit
+		}
+	}
+	if textHit == nil || textHit.Cursor != gfx.PointerCursorText || textHit.Bounds != fixture.editor.content {
+		t.Fatalf("text hit = %+v, content = %+v", textHit, fixture.editor.content)
+	}
+	if markerHit == nil || markerHit.Cursor != gfx.PointerCursorHand {
+		t.Fatalf("marker hit = %+v, want hand cursor", markerHit)
+	}
+	if foldHit == nil || foldHit.Cursor != gfx.PointerCursorHand {
+		t.Fatalf("fold hit = %+v, want hand cursor", foldHit)
+	}
+}
+
 func TestCodeEditorCaretBlinksByDefaultAndStopsWhenInactive(t *testing.T) {
 	fixture := newCodeFixture("hello")
 	var now time.Duration

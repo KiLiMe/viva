@@ -647,7 +647,7 @@ func (editor *CodeEditor) Paint(canvas *gfx.Canvas, theme gfx.Theme, bounds gfx.
 			// there.
 			TextBounds: content, TextSize: size, TextColor: gfx.Color{}, HideNativeOverlays: true, Placement: editor,
 		}
-		canvas.HitWithOptions(snapshot.ID, bounds, snapshot.Label, options)
+		canvas.HitWithOptions(snapshot.ID, content, snapshot.Label, options)
 	}
 	if markerLane > 0 && len(snapshot.GutterMarkers) != 0 {
 		canvas.Clip(bounds)
@@ -679,7 +679,7 @@ func (editor *CodeEditor) Paint(canvas *gfx.Canvas, theme gfx.Theme, bounds gfx.
 				if label == "" {
 					label = "Gutter marker"
 				}
-				canvas.HitWithOptions(marker.ID, gfx.Rect{X: markerX, Y: y, Width: markerLane, Height: lineHeight}, label, gfx.HitOptions{Role: gfx.RoleButton, Disabled: snapshot.Disabled})
+				canvas.HitWithOptions(marker.ID, gfx.Rect{X: markerX, Y: y, Width: markerLane, Height: lineHeight}, label, gfx.HitOptions{Role: gfx.RoleButton, Cursor: gfx.PointerCursorHand, Disabled: snapshot.Disabled})
 			}
 		}
 		canvas.Unclip()
@@ -726,7 +726,7 @@ func (editor *CodeEditor) Paint(canvas *gfx.Canvas, theme gfx.Theme, bounds gfx.
 			button := gfx.Rect{X: foldX + (foldLane-size)/2, Y: y + (lineHeight-size)/2, Width: size, Height: size}
 			canvas.DrawIcon(icon, button.Inset(gfx.All(1)), theme.MutedForeground)
 			if !marker.ID.IsZero() {
-				canvas.HitWithOptions(marker.ID, button, label, gfx.HitOptions{Role: gfx.RoleButton, Disabled: snapshot.Disabled})
+				canvas.HitWithOptions(marker.ID, button, label, gfx.HitOptions{Role: gfx.RoleButton, Cursor: gfx.PointerCursorHand, Disabled: snapshot.Disabled})
 			}
 		}
 		canvas.Unclip()
