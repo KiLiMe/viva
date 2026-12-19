@@ -262,7 +262,7 @@ func BenchmarkEngine(b *testing.B) {
 func TestLongLineCaretSkipsPositionTables(t *testing.T) {
 	engine := newTestEngine(t)
 	value := strings.Repeat("abcdef ", 150) + "a\u0301中文 שלום"
-	offsets := []int{0, 500, 1050, 1051, 1052, 1053, len(value)}
+	offsets := []int{-1, 0, 500, 1050, 1051, 1052, 1053, 1054, len(value), len(value) + 1}
 	positions := make([]float32, len(offsets))
 	for i, offset := range offsets {
 		positions[i] = engine.Caret(value, 13, 0, offset)

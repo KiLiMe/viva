@@ -22,15 +22,12 @@ func TestGTKPreeditClause(t *testing.T) {
 	var newList func() uintptr
 	var insert func(uintptr, uintptr)
 	var background func(uint16, uint16, uint16) uintptr
-	var version func() int32
-	api.bind(&version, "pango_version")
 	api.bind(&newList, "pango_attr_list_new")
 	api.bind(&insert, "pango_attr_list_insert")
 	api.bind(&background, "pango_attr_background_new")
 	if api.err != nil {
 		t.Fatal(api.err)
 	}
-	t.Logf("Pango %d", version())
 	ime := gtkIME{g: g}
 	list := newList()
 	defer g.attrListUnref(list)

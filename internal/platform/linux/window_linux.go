@@ -843,6 +843,13 @@ func (state *linuxWindowState) coalesceConfigures(event, heldExpose unsafe.Point
 		target = configure.Window
 	}
 	var heldSync unsafe.Pointer
+	consumeSync := func() {
+		if heldSync != nil {
+			state.win.protocolMessage((*xcbClientEvent)(heldSync))
+			state.win.api.free(heldSync)
+			heldSync = nil
+		}
+	}
 	var heldPointers []unsafe.Pointer
 	finish := func(boundary unsafe.Pointer) unsafe.Pointer {
 		if event == nil {
@@ -871,11 +878,7 @@ func (state *linuxWindowState) coalesceConfigures(event, heldExpose unsafe.Point
 			if newer.Window != target {
 				return finish(next)
 			}
-			if heldSync != nil {
-				state.win.protocolMessage((*xcbClientEvent)(heldSync))
-				state.win.api.free(heldSync)
-				heldSync = nil
-			}
+			consumeSync()
 			if configure == nil {
 				event, configure = next, newer
 				continue
@@ -918,10 +921,7 @@ func (state *linuxWindowState) coalesceConfigures(event, heldExpose unsafe.Point
 			message := (*xcbClientEvent)(next)
 			if message.Window == state.win.id && message.Format == 32 && message.Type == state.win.wmProtocols &&
 				state.win.syncRequestAtom != 0 && binary.LittleEndian.Uint32(message.Data[:4]) == state.win.syncRequestAtom && state.win.syncCounter != nil {
-				if heldSync != nil {
-					state.win.protocolMessage((*xcbClientEvent)(heldSync))
-					state.win.api.free(heldSync)
-				}
+				consumeSync()
 				heldSync = next
 				continue
 			}
@@ -1946,6 +1946,14 @@ func (application *linuxApplication) createWindow(config platform.Config) (*wind
 	return win, nil
 }
 
+func (win *window) mapWindow() error {
+	win.api.mapWindow(win.connection, win.id)
+	if win.api.flush(win.connection) <= 0 || win.api.connectionHasError(win.connection) != 0 {
+		return fmt.Errorf("linux: map X window")
+	}
+	return nil
+}
+
 func (win *window) postRedraw() {
 	// The frame clock posts this from a timer goroutine. xcb_flush on that
 	// thread polls the X socket and reads whatever the server already wrote,
@@ -2197,12 +2205,4 @@ func (state *linuxWindowState) keyReleased(release *xcbInputEvent) bool {
 		state.router.modifierKeys.release(uint32(release.Detail))
 	}
 	return wanted
-}
-
-func (win *window) mapWindow() error {
-	win.api.mapWindow(win.connection, win.id)
-	if win.api.flush(win.connection) <= 0 || win.api.connectionHasError(win.connection) != 0 {
-		return fmt.Errorf("linux: map X window")
-	}
-	return nil
 }

@@ -2,8 +2,10 @@ package softscene
 
 import (
 	"bytes"
+	"slices"
 	"testing"
 
+	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/internal/platform"
 	"github.com/vivaui/viva/internal/raster"
 	"github.com/vivaui/viva/internal/render"
@@ -177,4 +179,82 @@ func TestSteadyDistantChangesAllocateNothing(t *testing.T) {
 	}); allocs != 0 {
 		t.Fatalf("%g allocations per frame, want 0", allocs)
 	}
+}
+
+func TestReorderedOverlappingLabelsMatchFullPaint(t *testing.T) {
+	s := damageTestScene(t, nil)
+	a := platform.TextLabel{Width: 1, Height: 1, Identity: gfx.TextIdentity{Owner: 1}, Bitmap: []byte{0, 0, 255, 255}, BitmapWidth: 1, BitmapHeight: 1, BitmapStride: 4, BitmapID: 1}
+	b := a
+	b.Bitmap = []byte{255, 0, 0, 255}
+	b.BitmapID = 2
+	b.Identity.Owner = 2
+	frames := []platform.Frame{{TextLabels: []platform.TextLabel{a, b}}, {TextLabels: []platform.TextLabel{b, a}}}
+	step := 0
+	swap := func() {
+		if _, err := s.Apply(frames[step%2]); err != nil {
+			t.Fatal(err)
+		}
+		step++
+		if got := paintedArea(s.Paint()); got != 1 {
+			t.Fatalf("swap repainted %d pixels, want 1", got)
+		}
+	}
+	swap()
+	swap()
+	if allocs := testing.AllocsPerRun(50, swap); allocs != 0 {
+		t.Fatalf("%g allocations per swap, want 0", allocs)
+	}
+	checkFullPaint(t, s)
+}
+
+func TestMatchLabelsReservesNamedPicturesOnce(t *testing.T) {
+	var s Scene
+	var named, anonymous platform.TextLabel
+	named.Identity.Owner = 1
+	s.labels = []softLabel{{label: named}, {label: anonymous}}
+	s.matchLabels([]platform.TextLabel{anonymous, named, anonymous})
+	if !slices.Equal(s.matched, []int{2, 1, 0}) {
+		t.Fatalf("old positions %v, want [2 1 0]", s.matched)
+	}
+}
+
+func TestLabelClipDamagesOnlyExposedStrip(t *testing.T) {
+	s := damageTestScene(t, nil)
+	l := platform.TextLabel{Width: 20, Height: 10, Bitmap: []byte{0, 0, 255, 255}, BitmapWidth: 1, BitmapHeight: 1, BitmapStride: 4,
+		Clipped: true, Clip: gfx.Rect{Width: 15, Height: 10}}
+	for _, width := range []float32{15, 17} {
+		l.Clip.Width = width
+		if _, err := s.Apply(platform.Frame{TextLabels: []platform.TextLabel{l}}); err != nil {
+			t.Fatal(err)
+		}
+		if got := paintedArea(s.Paint()); width == 17 && got != 20 {
+			t.Fatalf("clip change repainted %d pixels, want 20", got)
+		}
+	}
+	checkFullPaint(t, s)
+}
+
+func checkFullPaint(t *testing.T, s *Scene) {
+	t.Helper()
+	partial := bytes.Clone(s.Canvas.Pix)
+	s.DamageAll()
+	s.Paint()
+	if !bytes.Equal(partial, s.Canvas.Pix) {
+		t.Fatal("partial repaint differs from full paint")
+	}
+}
+
+func TestSubpixelResizeMatchesFullPaint(t *testing.T) {
+	r := render.Rectangle{Kind: scene.KindRectangle, ID: 1, Bounds: scene.Rect{X: 10, Y: 10, Width: 40.1, Height: 40}, Radius: 5, Color: scene.Color{Alpha: 1}}
+	s, err := New(noText{}, 100, 100, 1.25, scene.Color{Red: 1, Alpha: 1}, []render.Rectangle{r}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Paint()
+	r.Bounds.Width = 40.3
+	if _, err := s.Apply(platform.Frame{Rectangles: []render.Rectangle{r}, Update: render.Update{First: 0, Count: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	s.Paint()
+	checkFullPaint(t, s)
 }

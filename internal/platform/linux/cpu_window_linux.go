@@ -52,16 +52,11 @@ type cpuWindowRenderer struct {
 	cornerShadow [4][]byte
 	// full says the next present composes the whole window again.
 	full bool
-	// scratch is where a damaged rectangle narrower than the canvas is packed
-	// row by row, because PutImage takes a rectangle without a stride. It is
-	// given back once the window has been idle for platform.IdleTrimDelay:
-	// lastPacked is when it was last used, and trimDue says it is still held.
-	scratch    []byte
-	lastPacked time.Time
-	trimDue    bool
-	// checked is set after the first request was checked with the server, so a
-	// wrong depth or drawable fails once with the server's reason instead of
-	// quietly drawing nothing.
+	// Wire packing can borrow a completed SHM mapping until the idle trim.
+	shm     shmUpload
+	scratch []byte
+	trimAt  time.Time
+	// Check wire requests until the server accepts the drawable and depth.
 	checked  bool
 	presents uint64
 	rebuilds uint64
@@ -251,10 +246,8 @@ func (renderer *cpuWindowRenderer) cacheCorners() {
 			renderer.cornerShadow[index] = make([]byte, need)
 		}
 		shadow := renderer.cornerShadow[index][:need]
-		for row := 0; row < height; row++ {
-			from := (int(box.Y)+row)*renderer.out.Stride + int(box.X)*4
-			copy(shadow[row*width*4:(row+1)*width*4], renderer.out.Pix[from:from+width*4])
-		}
+		start := int(box.Y)*renderer.out.Stride + int(box.X)*4
+		copyPackedRows(shadow, renderer.out.Pix[start:], renderer.out.Stride, width*4, height)
 		renderer.cornerShadow[index] = shadow
 	}
 }
@@ -287,10 +280,30 @@ func (renderer *cpuWindowRenderer) maskCorner(index int, area render.Scissor) {
 	}
 }
 
-// push copies one damaged rectangle of canvas to the window. A rectangle as
-// wide as the canvas is sent straight from its rows; a narrower one is packed
-// into the scratch buffer first. Both go in bounded strips. The caller flushes
-// the connection once after the frame's last rectangle.
+// X11 images and cached shadows omit the padding retained across canvas resizes.
+func copyPackedRows(dst, src []byte, stride, rowBytes, rows int) {
+	if stride == rowBytes {
+		copy(dst, src[:rows*rowBytes])
+		return
+	}
+	for row := range rows {
+		from := row * stride
+		copy(dst[row*rowBytes:(row+1)*rowBytes], src[from:from+rowBytes])
+	}
+}
+
+func (renderer *cpuWindowRenderer) packingBuffer(need int) []byte {
+	// The checked SHM request finished reading the mapping before returning.
+	if len(renderer.shm.pixels) >= need {
+		return renderer.shm.pixels
+	}
+	if len(renderer.scratch) < need {
+		renderer.scratch = make([]byte, need)
+	}
+	return renderer.scratch
+}
+
+// The caller flushes after the last damaged rectangle of the frame.
 func (renderer *cpuWindowRenderer) push(canvas *raster.Canvas, damage render.Scissor) error {
 	left, top := max(damage.Left, 0), max(damage.Top, 0)
 	right, bottom := min(damage.Right, canvas.Width), min(damage.Bottom, canvas.Height)
@@ -301,48 +314,51 @@ func (renderer *cpuWindowRenderer) push(canvas *raster.Canvas, damage render.Sci
 	if left > math.MaxInt16 || top+rows-1 > math.MaxInt16 {
 		return fmt.Errorf("linux: window image at %d,%d is beyond the X11 coordinate range", left, top)
 	}
-	var pixels []byte
-	if left == 0 && width == canvas.Width {
-		pixels = canvas.Pix[top*canvas.Stride : (top+rows)*canvas.Stride]
-	} else {
-		need := width * 4 * rows
-		if cap(renderer.scratch) < need {
-			renderer.scratch = make([]byte, need)
-		}
-		pixels = renderer.scratch[:need]
-		renderer.lastPacked, renderer.trimDue = time.Now(), true
-		for row := range rows {
-			from := (top+row)*canvas.Stride + left*4
-			copy(pixels[row*width*4:(row+1)*width*4], canvas.Pix[from:from+width*4])
-		}
+	rowBytes := width * 4
+	// A checked shared transfer costs a round trip. Keep small updates on the wire.
+	if size := int64(rowBytes) * int64(rows); size >= 1<<20 && size <= 64<<20 && renderer.shm.send(renderer, canvas, left, top, width, rows) {
+		renderer.scratch = nil
+		renderer.trimAt = time.Now().Add(platform.IdleTrimDelay)
+		return nil
 	}
-	stripRows := max(cpuImageStrip/(width*4), 1)
+	stripRows := max(cpuImageStrip/rowBytes, 1)
+	var buffer []byte
+	if canvas.Stride != rowBytes {
+		buffer = renderer.packingBuffer(min(stripRows, rows) * rowBytes)
+		renderer.trimAt = time.Now().Add(platform.IdleTrimDelay)
+	}
 	for row := 0; row < rows; row += stripRows {
 		count := min(stripRows, rows-row)
-		strip := pixels[row*width*4 : (row+count)*width*4]
+		start := (top+row)*canvas.Stride + left*4
+		var strip []byte
+		if buffer == nil {
+			strip = canvas.Pix[start : start+count*rowBytes]
+		} else {
+			strip = buffer[:count*rowBytes]
+			copyPackedRows(strip, canvas.Pix[start:], canvas.Stride, rowBytes, count)
+		}
 		cookie := renderer.win.api.putImage(renderer.win.connection, xcbImageFormatZPixmap, renderer.win.id,
 			renderer.gc, uint16(width), uint16(count), int16(left), int16(top+row), 0, renderer.depth,
 			uint32(len(strip)), &strip[0])
 		if !renderer.checked {
-			renderer.checked = true
 			if err := renderer.win.checkRequest("put window image", cookie); err != nil {
 				return err
 			}
+			renderer.checked = true
 		}
 	}
 	return nil
 }
 
-// trimDeadline is when the idle window gives back its packing buffer, if it
-// holds one. The event loop sleeps no longer than this, once.
+// The event loop wakes once to release idle upload buffers.
 func (renderer *cpuWindowRenderer) trimDeadline() (time.Time, bool) {
-	return renderer.lastPacked.Add(platform.IdleTrimDelay), renderer.trimDue
+	return renderer.trimAt, !renderer.trimAt.IsZero()
 }
 
-// trimIdle gives back the packing buffer, which only a present uses: the next
-// narrow rectangle makes it again.
+// Only a present needs upload storage.
 func (renderer *cpuWindowRenderer) trimIdle() {
-	renderer.scratch, renderer.trimDue = nil, false
+	renderer.shm.release(renderer.win)
+	renderer.scratch, renderer.trimAt = nil, time.Time{}
 }
 
 // releaseUnmapped gives back every picture the next full present makes again,
@@ -461,7 +477,7 @@ func (renderer *cpuWindowRenderer) close() {
 		renderer.win.api.flush(renderer.win.connection)
 		renderer.gc = 0
 	}
-	renderer.scratch = nil
+	renderer.trimIdle()
 	renderer.out = nil
 	renderer.cornerShadow = [4][]byte{}
 }

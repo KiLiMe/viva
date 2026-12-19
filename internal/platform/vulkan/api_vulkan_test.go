@@ -895,14 +895,14 @@ func TestResizeRecordsOnlyAcquiredImageAndCompletesBeforePresent(t *testing.T) {
 	r := newSuboptimalTestRenderer(vkSuccess, vkSuccess, new(int))
 	r.width, r.height = 80, 80
 	r.api.getSwapchainImages = func(_, _ uintptr, count *uint32, images *uintptr) int32 {
-		*count = 3
 		if images != nil {
-			copy(unsafe.Slice(images, 3), []uintptr{101, 102, 103})
+			copy(unsafe.Slice(images, *count), []uintptr{101, 102, 103})
 		}
+		*count = 3
 		return vkSuccess
 	}
-	r.api.allocateCommandBuffers = func(_ uintptr, _ *vkCommandBufferAllocateInfo, b *uintptr) int32 {
-		copy(unsafe.Slice(b, 4), []uintptr{601, 602, 603, 604})
+	r.api.allocateCommandBuffers = func(_ uintptr, info *vkCommandBufferAllocateInfo, b *uintptr) int32 {
+		copy(unsafe.Slice(b, info.Count), []uintptr{601, 602, 603, 604})
 		return vkSuccess
 	}
 	var recorded []uintptr
@@ -917,15 +917,19 @@ func TestResizeRecordsOnlyAcquiredImageAndCompletesBeforePresent(t *testing.T) {
 	if len(recorded) != 0 {
 		t.Fatalf("recorded unused buffers %v", recorded)
 	}
-	for range 2 {
+	for _, present := range []func() error{r.Present, r.PresentFull} {
+		calls = nil
+		if err := present(); err != nil {
+			t.Fatal(err)
+		}
 		if err := r.Present(); err != nil {
 			t.Fatal(err)
+		}
+		if !slices.Equal(calls, []string{"wait", "submit", "wait", "present", "wait", "submit", "present"}) {
+			t.Fatalf("frame sequence %v", calls)
 		}
 	}
 	if !slices.Equal(recorded, []uintptr{601}) {
 		t.Fatalf("recorded %v", recorded)
-	}
-	if !slices.Equal(calls, []string{"wait", "submit", "wait", "present", "wait", "submit", "present"}) {
-		t.Fatalf("frame sequence %v", calls)
 	}
 }

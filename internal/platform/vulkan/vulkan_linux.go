@@ -840,9 +840,8 @@ func (renderer *Renderer) createScenePipelines(extent vkExtent2D) error {
 	return nil
 }
 
-// recordCommands makes every target image's commands stale and records them at
-// extent now: what a new swapchain, a new frame or a rebuilt device needs before
-// its first submit. A changed scene only invalidateCommands.
+// recordCommands eagerly refreshes every image for callers that need recording
+// errors immediately. New swapchains defer recording until image acquisition.
 func (renderer *Renderer) recordCommands(extent vkExtent2D) error {
 	renderer.recordExtent = extent
 	renderer.invalidateCommands()

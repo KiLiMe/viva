@@ -15,96 +15,83 @@ type RectangleDamage struct {
 	byID map[scene.ID]int
 }
 
-// AddChanged adds the pixels old and next may paint at one slot. A shape that
-// only changed bounds keeps the pixels both versions cover: a window stretching
-// a panel damages the edge strip that moved instead of the whole panel. Rounded
-// corners and shadows fade past the edge by their radius, so their edge damage
-// carries that reach.
+// AddChanged preserves the common interior when only the bounds change.
+// Rounded corners and shadows also need the band around each moving edge.
 func (damage *RectangleDamage) AddChanged(region *Region, old, next *render.Rectangle, scale float32) {
-	if boundsOnlyChange(old, next) {
-		oldBox, nextBox := Box(old, scale), Box(next, scale)
-		switch old.Kind {
-		case scene.KindRectangle:
-			region.AddDifference(oldBox, nextBox)
-			if old.Radius > 0 {
-				addCornerDamage(region, rectangleBox(old.Bounds, scale), rectangleBox(next.Bounds, scale), int(math.Ceil(float64(old.Radius*scale)))+1)
-			}
-			return
-		case scene.KindShadow:
-			region.AddDifference(oldBox, nextBox)
-			// Along a straight edge only the blur reach changes; the rounded
-			// corners reach further, so they get their own boxes.
-			edgeReach := int(math.Ceil(float64(old.Shadow.Extent()*max(scale, 1)))) + 1
-			cornerReach := int(math.Ceil(float64((old.Shadow.Extent()+old.Radius)*max(scale, 1)))) + 1
-			addEdgeDamage(region, rectangleBox(old.Bounds, scale), rectangleBox(next.Bounds, scale), edgeReach)
-			addCornerDamage(region, rectangleBox(old.Bounds, scale), rectangleBox(next.Bounds, scale), cornerReach)
-			return
-		}
+	if !(scale > 0) {
+		scale = 1
 	}
-	region.Add(Box(old, scale))
-	region.Add(Box(next, scale))
+	a, b := Box(old, scale), Box(next, scale)
+	if (old.Kind != scene.KindRectangle && old.Kind != scene.KindShadow) || !boundsOnlyChange(old, next) {
+		region.Add(a)
+		region.Add(b)
+		return
+	}
+	region.AddDifference(a, b)
+	if old.Kind == scene.KindShadow {
+		reach := int(math.Ceil(float64(old.Shadow.Extent()*max(scale, 1)))) + 1
+		addOutlineDamage(region, old, next, scale, reach)
+	} else if old.Radius > 0 {
+		addOutlineDamage(region, old, next, scale, 1)
+	}
 }
 
-// boundsOnlyChange reports whether two rectangles paint the same thing except
-// for their bounds.
 func boundsOnlyChange(old, next *render.Rectangle) bool {
-	if old.Kind != next.Kind {
-		return false
-	}
-	a, b := *old, *next
-	a.Bounds, b.Bounds = scene.Rect{}, scene.Rect{}
-	return a == b
+	a := *old
+	a.Bounds = next.Bounds
+	return a == *next
 }
 
-// addCornerDamage adds the pixels near corners that moved between old and
-// next. A rounded rectangle keeps its straight edges between the corners, so
-// inside the area both versions cover only the corners change.
-func addCornerDamage(region *Region, old, next render.Scissor, reach int) {
-	topLeft := old.Top != next.Top || old.Left != next.Left
-	topRight := old.Top != next.Top || old.Right != next.Right
-	bottomLeft := old.Bottom != next.Bottom || old.Left != next.Left
-	bottomRight := old.Bottom != next.Bottom || old.Right != next.Right
-	if topLeft {
-		region.Add(render.Scissor{
-			Left: min(old.Left, next.Left) - reach, Top: min(old.Top, next.Top) - reach,
-			Right: max(old.Left, next.Left) + reach, Bottom: max(old.Top, next.Top) + reach,
-		})
+// Compare logical edges before rounding: a subpixel move can change coverage
+// even if both outlines touch exactly the same device pixels.
+func addOutlineDamage(region *Region, before, after *render.Rectangle, scale float32, edgeReach int) {
+	a, b := before.Bounds, after.Bounds
+	old, next := rectangleBox(a, scale), rectangleBox(b, scale)
+	left, right := a.X != b.X, a.X+a.Width != b.X+b.Width
+	top, bottom := a.Y != b.Y, a.Y+a.Height != b.Y+b.Height
+	// Small controls clamp their radius to half their shortest side. Resizing
+	// them can change even the corners whose centers would otherwise stay put.
+	clamped := min(before.Radius, a.Width/2, a.Height/2) != min(after.Radius, b.Width/2, b.Height/2)
+	reach := edgeReach + int(math.Ceil(float64(before.Radius*scale)))
+	corner := func(x, y, nx, ny int) {
+		region.Add(render.Scissor{Left: min(x, nx) - reach, Top: min(y, ny) - reach, Right: max(x, nx) + reach, Bottom: max(y, ny) + reach})
 	}
-	if topRight {
-		region.Add(render.Scissor{
-			Left: min(old.Right, next.Right) - reach, Top: min(old.Top, next.Top) - reach,
-			Right: max(old.Right, next.Right) + reach, Bottom: max(old.Top, next.Top) + reach,
-		})
+	if clamped || top || left {
+		corner(old.Left, old.Top, next.Left, next.Top)
 	}
-	if bottomLeft {
-		region.Add(render.Scissor{
-			Left: min(old.Left, next.Left) - reach, Top: min(old.Bottom, next.Bottom) - reach,
-			Right: max(old.Left, next.Left) + reach, Bottom: max(old.Bottom, next.Bottom) + reach,
-		})
+	if clamped || top || right {
+		corner(old.Right, old.Top, next.Right, next.Top)
 	}
-	if bottomRight {
-		region.Add(render.Scissor{
-			Left: min(old.Right, next.Right) - reach, Top: min(old.Bottom, next.Bottom) - reach,
-			Right: max(old.Right, next.Right) + reach, Bottom: max(old.Bottom, next.Bottom) + reach,
-		})
+	if clamped || bottom || left {
+		corner(old.Left, old.Bottom, next.Left, next.Bottom)
 	}
-}
-
-// addEdgeDamage adds a band of reach pixels around each edge that moved between
-// old and next, as the rounded corner or shadow of that edge changed inside the
-// overlapping fill.
-func addEdgeDamage(region *Region, old, next render.Scissor, reach int) {
-	if old.Left != next.Left {
-		region.Add(render.Scissor{Left: min(old.Left, next.Left) - reach, Top: min(old.Top, next.Top) - reach, Right: max(old.Left, next.Left) + reach, Bottom: max(old.Bottom, next.Bottom) + reach})
+	if clamped || bottom || right {
+		corner(old.Right, old.Bottom, next.Right, next.Bottom)
 	}
-	if old.Right != next.Right {
-		region.Add(render.Scissor{Left: min(old.Right, next.Right) - reach, Top: min(old.Top, next.Top) - reach, Right: max(old.Right, next.Right) + reach, Bottom: max(old.Bottom, next.Bottom) + reach})
+	bounds := unionBox(old, next)
+	bounds.Left -= edgeReach
+	bounds.Top -= edgeReach
+	bounds.Right += edgeReach
+	bounds.Bottom += edgeReach
+	if left {
+		strip := bounds
+		strip.Right = max(old.Left, next.Left) + edgeReach
+		region.Add(strip)
 	}
-	if old.Top != next.Top {
-		region.Add(render.Scissor{Left: min(old.Left, next.Left) - reach, Top: min(old.Top, next.Top) - reach, Right: max(old.Right, next.Right) + reach, Bottom: max(old.Top, next.Top) + reach})
+	if right {
+		strip := bounds
+		strip.Left = min(old.Right, next.Right) - edgeReach
+		region.Add(strip)
 	}
-	if old.Bottom != next.Bottom {
-		region.Add(render.Scissor{Left: min(old.Left, next.Left) - reach, Top: min(old.Bottom, next.Bottom) - reach, Right: max(old.Right, next.Right) + reach, Bottom: max(old.Bottom, next.Bottom) + reach})
+	if top {
+		strip := bounds
+		strip.Bottom = max(old.Top, next.Top) + edgeReach
+		region.Add(strip)
+	}
+	if bottom {
+		strip := bounds
+		strip.Top = min(old.Bottom, next.Bottom) - edgeReach
+		region.Add(strip)
 	}
 }
 
@@ -121,18 +108,15 @@ func (damage *RectangleDamage) AddSuffix(region *Region, old, next []render.Rect
 			region.Add(Box(&next[index], scale))
 		}
 	}
-	empty := func(rectangle *render.Rectangle) bool {
-		box := Box(rectangle, scale)
-		return box.Right <= box.Left || box.Bottom <= box.Top
-	}
+	invisible := func(rectangle *render.Rectangle) bool { return empty(Box(rectangle, scale)) }
 	for index := range old {
-		if !empty(&old[index]) && old[index].ID == 0 {
+		if old[index].ID == 0 && !invisible(&old[index]) {
 			addAll()
 			return
 		}
 	}
 	for index := range next {
-		if !empty(&next[index]) && next[index].ID == 0 {
+		if next[index].ID == 0 && !invisible(&next[index]) {
 			addAll()
 			return
 		}
@@ -142,7 +126,7 @@ func (damage *RectangleDamage) AddSuffix(region *Region, old, next []render.Rect
 	}
 	clear(damage.byID)
 	for index := range old {
-		if empty(&old[index]) {
+		if invisible(&old[index]) {
 			continue
 		}
 		if _, duplicate := damage.byID[old[index].ID]; duplicate {
@@ -151,31 +135,28 @@ func (damage *RectangleDamage) AddSuffix(region *Region, old, next []render.Rect
 		}
 		damage.byID[old[index].ID] = index
 	}
-	previousAt, reordered := -1, false
+	previousAt := -1
 	for index := range next {
-		rectangle := next[index]
-		if empty(&rectangle) {
+		rectangle := &next[index]
+		box := Box(rectangle, scale)
+		if empty(box) {
 			continue
 		}
 		at, found := damage.byID[rectangle.ID]
 		if !found {
-			region.Add(Box(&rectangle, scale))
+			region.Add(box)
 			continue
 		}
 		if at < previousAt {
-			reordered = true
+			// Changing paint order can change every overlapping pixel.
+			addAll()
+			return
 		}
-		previousAt = max(previousAt, at)
-		if previous := old[at]; previous != rectangle {
-			damage.AddChanged(region, &previous, &rectangle, scale)
+		previousAt = at
+		if previous := &old[at]; *previous != *rectangle {
+			damage.AddChanged(region, previous, rectangle, scale)
 		}
 		delete(damage.byID, rectangle.ID)
-	}
-	if reordered {
-		// Existing shapes changed their painting order, which can composite
-		// them differently wherever they overlap: repaint the suffix.
-		addAll()
-		return
 	}
 	for _, at := range damage.byID {
 		region.Add(Box(&old[at], scale))

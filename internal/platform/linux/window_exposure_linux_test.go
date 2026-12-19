@@ -123,22 +123,12 @@ func TestExposureBeforeQueuedResizePresentsOnce(t *testing.T) {
 		queue = append(queue, unsafe.Pointer(&input))
 		wantFree := len(queue)
 		freed := 0
-		win := &window{
-			id: 9, width: 800, height: 600,
-			wmProtocols: 10, syncRequestAtom: 11, syncCounter: &syncCounter{id: 1},
-			api: &xcbAPI{
-				free: func(unsafe.Pointer) { freed++ },
-				pollForEvent: func(uintptr) unsafe.Pointer {
-					if len(queue) == 0 {
-						return nil
-					}
-					e := queue[0]
-					queue = queue[1:]
-					return e
-				},
-			},
-		}
-		state := &linuxWindowState{win: win, renderer: r}
+		state := queuedReadAheadState(queue)
+		state.renderer = r
+		win := state.win
+		win.id, win.width, win.height = 9, 800, 600
+		win.wmProtocols, win.syncRequestAtom, win.syncCounter = 10, 11, &syncCounter{id: 1}
+		win.api.free = func(unsafe.Pointer) { freed++ }
 		for {
 			e := state.nextEvent()
 			if e == nil {
@@ -173,6 +163,7 @@ func TestExposureBeforeQueuedResizePresentsOnce(t *testing.T) {
 		}
 	}
 }
+
 func TestLateQueuedResizeDamage(t *testing.T) {
 	for _, width := range []uint32{640, 800} {
 		r := &fakeWindowRenderer{deviceWidth: width, deviceHeight: 600}
@@ -182,20 +173,15 @@ func TestLateQueuedResizeDamage(t *testing.T) {
 		later := exp
 		q := []unsafe.Pointer{unsafe.Pointer(&exp), unsafe.Pointer(&boundary), unsafe.Pointer(&later)}
 		freed := 0
-		w := &window{id: 9, width: 800, height: 600, api: &xcbAPI{pollForEvent: func(uintptr) unsafe.Pointer {
-			if len(q) == 0 {
-				return nil
-			}
-			e := q[0]
-			q = q[1:]
-			return e
-		}, free: func(e unsafe.Pointer) {
+		s := queuedReadAheadState(q)
+		s.renderer = r
+		s.win.id, s.win.width, s.win.height = 9, 800, 600
+		s.win.api.free = func(e unsafe.Pointer) {
 			if e != unsafe.Pointer(&exp) {
 				t.Fatal("wrong event")
 			}
 			freed++
-		}}}
-		s := &linuxWindowState{win: w, renderer: r}
+		}
 		s.holdEvents(unsafe.Pointer(&property))
 		if err := s.resized(); err != nil {
 			t.Fatal(err)

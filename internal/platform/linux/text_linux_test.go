@@ -448,6 +448,11 @@ func TestGridTilesMatchColdDrawing(t *testing.T) {
 			t.Fatalf("scale %g lcd %v skip %d size %g", scale, lcd, skip, l.FontSize)
 		}
 	}
+	defer monoMainWeight.Store(monoMainWeight.Swap(400))
+	check(1, 0, false)
+	monoMainWeight.Store(900)
+	check(1, 0, false)
+	monoMainWeight.Store(400)
 	for _, lcd := range []bool{false, true} {
 		for _, scale := range []float32{1, 1.25, 1.5, 1.75, 2} {
 			for _, skip := range []int{0, 3, 17} {

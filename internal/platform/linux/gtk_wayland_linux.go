@@ -687,7 +687,7 @@ func (s *waylandSurface) freeBuffer(width, height int) *wlBuffer {
 			return b
 		}
 		b.destroy()
-		s.buffers = append(s.buffers[:i], s.buffers[i+1:]...)
+		s.buffers = slices.Delete(s.buffers, i, i+1)
 	}
 	if len(s.buffers) >= maxBuffers {
 		return nil

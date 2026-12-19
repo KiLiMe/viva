@@ -14,7 +14,9 @@ type tileKey struct {
 	family, value           string
 	fonts                   fontSettings
 	size                    float32
-	run                     gfx.TextRun
+	color                   gfx.Color
+	weight                  int32
+	italic, ligatures       bool
 	origin, span            float64
 	width, height, baseline int
 	lcd                     bool
@@ -34,7 +36,10 @@ type gridTiles struct {
 
 // queue reports whether Cairo can skip this run.
 func (c *gridTiles) queue(key tileKey, x int) bool {
-	key.run.Column = 0
+	// LCD tiles hold coverage only. The current foreground lives in spans.
+	if key.lcd {
+		key.color = gfx.Color{}
+	}
 	pixels := c.entries[key]
 	c.pending = append(c.pending, gridTile{key, x, pixels})
 	return pixels != nil

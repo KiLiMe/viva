@@ -531,7 +531,7 @@ func (editor *CodeEditor) Paint(canvas *gfx.Canvas, theme gfx.Theme, bounds gfx.
 	if paint.invisibleColor.Alpha == 0 {
 		paint.invisibleColor = theme.MutedForeground
 	}
-	paint.lastColumn = paint.firstColumn + cols + 8
+	paint.lastColumn = paint.firstColumn + cols + codeColumnOverscan
 	if editor.wrap {
 		editor.retainedColumns = 0
 	} else {
@@ -988,6 +988,8 @@ func caretColor(requested, text gfx.Color) gfx.Color {
 	return requested
 }
 
+const codeColumnOverscan = 8
+
 // Keep clipped labels stable without changing the viewport used for hit testing.
 func (paint *codePaint) labelEnd(row codeRow, inset float32) int {
 	end := paint.lastColumn
@@ -995,7 +997,7 @@ func (paint *codePaint) labelEnd(row codeRow, inset float32) int {
 		return end
 	}
 	if inset == 0 {
-		end = max(end, paint.firstColumn+paint.editor.retainedColumns+8)
+		end = paint.firstColumn + paint.editor.retainedColumns + codeColumnOverscan
 	}
 	if int(row.cells) <= end {
 		return end
@@ -1027,7 +1029,7 @@ func (paint *codePaint) row(index int, y float32) {
 	firstColumn, lastColumn := paint.firstColumn, paint.lastColumn
 	if inset > 0 {
 		paint.firstColumn = max(0, int((editor.scrollX-inset)/paint.cellWidth))
-		paint.lastColumn = int((editor.scrollX-inset+editor.content.Width)/paint.cellWidth) + 8
+		paint.lastColumn = int((editor.scrollX-inset+editor.content.Width)/paint.cellWidth) + codeColumnOverscan
 	}
 	rowStart, rowEnd := int(row.start), int(row.end)
 	if paint.showIndentGuides && editor.firstOfLine(index) {
@@ -1116,9 +1118,8 @@ func (paint *codePaint) row(index int, y float32) {
 	shown := editor.rowText(row)
 	highlight := paint.lineRuns(row)
 	paint.representationBlobs(row, y, left, highlight)
-	labelEnd := paint.labelEnd(row, inset)
 	spec := gridRunSpec{
-		tabWidth: editor.tabWidth, firstColumn: paint.firstColumn, lastColumn: labelEnd,
+		tabWidth: editor.tabWidth, firstColumn: paint.firstColumn, lastColumn: paint.labelEnd(row, inset),
 		representations: editor.reps, representationColor: paint.invisibleColor,
 		foreground: paint.foreground, background: paint.background, disabled: editor.disabled,
 		highlight: highlight, highlightBase: rowStart - int(row.lineStart),

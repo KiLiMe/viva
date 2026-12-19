@@ -697,7 +697,8 @@ func (services *textServices) drawRuns(context uintptr, label platform.TextLabel
 		return fmt.Errorf("linux: invalid fixed-pitch cell width")
 	}
 	family := monoFamily(label.MonoFace)
-	baseMetrics, err := services.configureMonoText("M", family, label.FontSize*scale, label.Weight, false)
+	size := label.FontSize * scale
+	baseMetrics, err := services.configureMonoText("M", family, size, label.Weight, false)
 	if err != nil {
 		return err
 	}
@@ -724,14 +725,16 @@ func (services *textServices) drawRuns(context uintptr, label platform.TextLabel
 		if min(float64(owned.From), left) >= shownRight || max(float64(owned.To), left+span) <= shownLeft {
 			continue // the run is outside the window of the line
 		}
-		from, to := min(max(owned.From-skip, 0), width), min(max(owned.To-skip, 0), width)
+		weight := chosenMonoWeight(run.Weight)
+		from, to := max(owned.From-skip, 0), min(owned.To-skip, width)
 		if lcd && run.Cells > 0 && piece != "" && to > from {
 			services.addSpan(from, to, [4]float32{run.Color.Red, run.Color.Green, run.Color.Blue, run.Color.Alpha})
 		}
 		if cache && to > from && to-from <= 128 && len(piece) <= 32 && piece != "" {
 			key := tileKey{
 				family: family, value: piece, fonts: services.appliedFonts,
-				size: label.FontSize * scale, run: run, origin: left - float64(skip+from),
+				size: size, weight: weight, italic: run.Italic, ligatures: run.Ligatures,
+				color: run.Color, origin: left - float64(skip+from),
 				span: span, width: to - from, height: height, baseline: int(baseline), lcd: lcd,
 			}
 			if services.tiles.queue(key, from) {
@@ -757,7 +760,7 @@ func (services *textServices) drawRuns(context uintptr, label platform.TextLabel
 			// A bidi row may be painted through several style clips. Its italic
 			// glyphs must keep the upright layout that defines those clips.
 			slant := run.Italic && !printableASCII(piece) && textmetrics.Bidirectional(piece)
-			metrics, err = services.configureMonoText(piece, family, label.FontSize*scale, run.Weight, run.Italic && !slant)
+			metrics, err = services.configureLayoutAt(piece, family, size, weight, run.Italic && !slant)
 			if err != nil {
 				services.cairoRestore(context)
 				return err
@@ -780,7 +783,7 @@ func (services *textServices) drawRuns(context uintptr, label platform.TextLabel
 			first := max(int(math.Floor((shownLeft-left)/pitch))-1, 0)
 			last := min(int(math.Ceil((shownRight-left)/pitch))+1, len(piece))
 			for index := first; index < last; index++ {
-				metrics, err = services.configureMonoText(piece[index:index+1], family, label.FontSize*scale, run.Weight, run.Italic)
+				metrics, err = services.configureLayoutAt(piece[index:index+1], family, size, weight, run.Italic)
 				if err != nil {
 					services.cairoRestore(context)
 					return err
@@ -790,7 +793,7 @@ func (services *textServices) drawRuns(context uintptr, label platform.TextLabel
 				services.showLayout(context, services.layout)
 			}
 		} else if piece != "" {
-			metrics, err = services.configureMonoText(piece, family, label.FontSize*scale, run.Weight, run.Italic)
+			metrics, err = services.configureLayoutAt(piece, family, size, weight, run.Italic)
 			if err != nil {
 				services.cairoRestore(context)
 				return err
@@ -806,7 +809,7 @@ func (services *textServices) drawRuns(context uintptr, label platform.TextLabel
 		services.cairoRestore(context)
 		if run.Underline || run.Strike {
 			source()
-			services.cairoSetLineWidth(context, max(1, float64(label.FontSize*scale)/16))
+			services.cairoSetLineWidth(context, max(1, float64(size)/16))
 			if run.Underline {
 				y := min(float64(height)-0.5, baseline+max(1, float64(metrics.Descent)*0.45))
 				services.cairoMoveTo(context, left, y)

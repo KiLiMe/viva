@@ -494,3 +494,29 @@ func TestPresenceMovesAQuadLabel(t *testing.T) {
 		t.Fatalf("tint = %+v, want the caller's %+v (the fade is in the label colour)", texts[0].Tint, quad.Tint)
 	}
 }
+
+func TestMenuBorderCacheKeepsSilhouetteEdges(t *testing.T) {
+	var canvas Canvas
+	var first []Triangle
+	for pass := range 2 {
+		canvas.triangles = canvas.triangles[:0]
+		for row := range 20 {
+			y := float32(row * 25)
+			backing := Rectangle{Bounds: Rect{Y: y, Width: 170, Height: 24}, Radius: 5, Color: Color{Alpha: 1}}
+			fill := Rectangle{Bounds: Rect{X: 1, Y: y + 1, Width: 168, Height: 22}, Radius: 4}
+			appendRoundedBorderRing(&canvas, backing, fill)
+		}
+		if pass == 0 {
+			first = append(first, canvas.triangles...)
+		}
+	}
+	if len(canvas.rings) != 20 || len(first) == 0 || len(first) != len(canvas.triangles) {
+		t.Fatal("menu border geometry was not retained")
+	}
+	for i, want := range first {
+		got := canvas.triangles[i]
+		if got.Points != want.Points || got.EdgeMask != want.EdgeMask {
+			t.Fatalf("cached triangle %d lost its outline", i)
+		}
+	}
+}

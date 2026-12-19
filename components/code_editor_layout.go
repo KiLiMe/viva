@@ -171,16 +171,16 @@ func (editor *CodeEditor) fitWithFolds(value string, cols int, wrap bool, tabWid
 }
 
 func (editor *CodeEditor) fitWithRepresentations(value string, cols int, wrap bool, tabWidth int, folds []CodeEditorFoldRange, reps []CodeRepresentation) {
-	// An unwrapped row ends at the newline regardless of the viewport. Keep
-	// the column count current for SoftWrapOffsets without rebuilding the index.
-	if !wrap && !editor.wrap {
-		editor.cols = cols
-	}
-	sameGrid := editor.fitted && editor.wrap == wrap && editor.tabWidth == tabWidth && slices.Equal(editor.foldInput, folds) && slices.Equal(editor.reps, reps)
-	if sameGrid && editor.cols == cols && (editor.text == value || editor.refit(value)) {
-		return
-	}
+	sameGrid := editor.fitted && editor.wrap == wrap && editor.tabWidth == tabWidth &&
+		slices.Equal(editor.foldInput, folds) && slices.Equal(editor.reps, reps)
 	widthOnly := sameGrid && wrap && editor.cols != cols && editor.text == value
+	if sameGrid && (!wrap || editor.cols == cols) {
+		// Unwrapped rows are independent of width, but SoftWrapOffsets needs it.
+		editor.cols = cols
+		if editor.text == value || editor.refit(value) {
+			return
+		}
+	}
 	// With no folds or soft breaks the widest row proves every line still fits.
 	if widthOnly && len(editor.folds) == 0 && len(editor.rows) == editor.lineCount && editor.widest <= cols {
 		editor.cols = cols
@@ -195,6 +195,8 @@ func (editor *CodeEditor) fitWithRepresentations(value string, cols int, wrap bo
 		editor.goalActive = false
 	}
 	editor.fitted, editor.cols, editor.wrap, editor.tabWidth, editor.text = true, cols, wrap, tabWidth, value
+	editor.shown = editor.shown[:0]
+	editor.deadShown, editor.widest, editor.runLine = 0, 0, -1
 	if widthOnly {
 		editor.rewrap()
 		return
@@ -205,9 +207,6 @@ func (editor *CodeEditor) fitWithRepresentations(value string, cols int, wrap bo
 	editor.folds = editor.folds[:0]
 	editor.rows = editor.rows[:0]
 	editor.indents, editor.rawIndents = nil, editor.rawIndents[:0]
-	editor.shown = editor.shown[:0]
-	editor.deadShown = 0
-	editor.widest = 0
 	if len(value) > 1<<30 {
 		// Rows are indexed with 32 bits; a text this long is not an editor's.
 		value = ""
@@ -222,34 +221,34 @@ func (editor *CodeEditor) fitWithRepresentations(value string, cols int, wrap bo
 		editor.folds = append(editor.folds, fold)
 		lastFoldEnd = fold.LastLine
 	}
-	line, foldIndex := 0, 0
-	for start := 0; ; line++ {
-		end := len(value)
-		if newline := strings.IndexByte(value[start:], '\n'); newline >= 0 {
+	editor.lineCount = logicalLines
+	editor.appendLines(0, len(value), 0)
+}
+
+// Both full layouts and edits include the last line, even when it is empty.
+// Edits with active folds always take the full layout path.
+func (editor *CodeEditor) appendLines(start, limit, line int) {
+	value := editor.text
+	folds := editor.folds
+	for ; ; line++ {
+		end := limit
+		if newline := strings.IndexByte(value[start:limit], '\n'); newline >= 0 {
 			end = start + newline
 		}
-		rowEnd := end
-		if end < len(value) && end > start && value[end-1] == '\r' {
-			rowEnd--
-		}
-		for foldIndex < len(editor.folds) && editor.folds[foldIndex].LastLine < line {
-			foldIndex++
-		}
-		hidden := false
-		if foldIndex < len(editor.folds) {
-			fold := editor.folds[foldIndex]
-			hidden = fold.Header >= 0 && fold.LastLine > fold.Header && fold.Header < line && line <= fold.LastLine
-		}
-		if !hidden {
+		if len(folds) == 0 || line <= folds[0].Header {
+			rowEnd := end
+			if end < len(value) && end > start && value[end-1] == '\r' {
+				rowEnd--
+			}
 			editor.appendLine(value, start, rowEnd, line)
+		} else if line == folds[0].LastLine {
+			folds = folds[1:]
 		}
-		if end >= len(value) {
-			break
+		if end == limit {
+			return
 		}
 		start = end + 1
 	}
-	editor.lineCount = line + 1
-	editor.runLine = -1
 }
 
 // rewrap reuses the previous index for line boundaries and cell counts.
@@ -264,8 +263,6 @@ func (editor *CodeEditor) rewrap() {
 	}
 	previous := editor.rows
 	editor.rows, editor.scratchRows = editor.scratchRows[:0], previous[:0]
-	editor.shown = editor.shown[:0]
-	editor.deadShown, editor.widest, editor.runLine = 0, 0, -1
 	for i := 0; i < len(previous); {
 		first := previous[i]
 		end := i + 1
@@ -320,21 +317,7 @@ func (editor *CodeEditor) refit(value string) bool {
 	editor.text = value
 	editor.wrapMetrics = nil
 	tail := len(editor.rows)
-	for start := from; ; line++ {
-		end := newTo
-		if newline := strings.IndexByte(value[start:newTo], '\n'); newline >= 0 {
-			end = start + newline
-		}
-		rowEnd := end
-		if end < len(value) && end > start && value[end-1] == '\r' {
-			rowEnd--
-		}
-		editor.appendLine(value, start, rowEnd, line)
-		if end >= newTo {
-			break
-		}
-		start = end + 1
-	}
+	editor.appendLines(from, newTo, line)
 	made := len(editor.rows) - tail
 	editor.rows = slices.Grow(editor.rows, made)
 	editor.scratchRows = append(editor.scratchRows[:0], editor.rows[tail:]...)
@@ -467,9 +450,8 @@ func (editor *CodeEditor) appendLine(value string, start, end, line int) {
 			}
 			editor.addRow(value, rowStart, cut, start, line, cutColumn)
 			rowStart, wordStart = cut, -1
-			column = editor.columnBetween(value, cut, at)
-			// Only a tab's width depends on column. Tabs are separate clusters
-			// and do not wrap here. A wide cluster can still overflow the moved word.
+			// A moved word contains no tabs, so its width is independent of its origin.
+			column -= cutColumn
 			if column > 0 && column+width > editor.cols {
 				editor.addRow(value, rowStart, at, start, line, column)
 				rowStart, column = at, 0
@@ -502,8 +484,8 @@ func (editor *CodeEditor) addRow(value string, start, end, lineStart, line, cell
 		replaced := false
 		for at := start; at < end; {
 			r, size := decodeAt(value, at)
-			width := displayCells(r, column, editor.tabWidth, editor.reps)
 			representation, represented := representationOf(editor.reps, r)
+			width := displayCellsFor(r, column, editor.tabWidth, representation, represented)
 			if represented || r == '\t' {
 				if !replaced {
 					expanded.Grow(cells + 4)

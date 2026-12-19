@@ -17,6 +17,7 @@ package softscene
 import (
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/internal/platform"
@@ -56,8 +57,11 @@ type Scene struct {
 	// Clear is the color the canvas is cleared to before it is painted.
 	Clear scene.Color
 
-	Rects  []render.Rectangle
-	labels []softLabel
+	Rects   []render.Rectangle
+	labels  []softLabel
+	spare   []softLabel
+	matched []int // one-based old positions, zero for a new label
+	used    []bool
 	// Views are the places native views fill; holes are the same in device pixels.
 	Views []platform.NativeView
 	// overlay is a picture drawn after the frame's own content in its layer: a
@@ -224,65 +228,10 @@ func (s *Scene) applyRectangles(frame platform.Frame) error {
 	return nil
 }
 
-// setLabels replaces the label list. A slot whose label is the same as before
-// keeps its picture; slots are matched by identity first and by their ink
-// second, so inserting or reordering labels does not redraw the ones that did
-// not change.
 func (s *Scene) setLabels(labels []platform.TextLabel) error {
-	if len(labels) == len(s.labels) && labelsAligned(s.labels, labels) {
-		for i := range labels {
-			if err := s.setLabel(&s.labels[i], labels[i]); err != nil {
-				return fmt.Errorf("softscene: label %d: %w", i, err)
-			}
-		}
-		return nil
+	if !labelsAligned(s.labels, labels) {
+		s.matchLabels(labels)
 	}
-	old := s.labels
-	next := make([]softLabel, len(labels))
-	matched := make([]bool, len(labels))
-	used := make([]bool, len(old))
-	for i := range labels {
-		identity := labels[i].Identity
-		if identity.IsZero() {
-			continue
-		}
-		for j := range old {
-			if !used[j] && old[j].label.Identity == identity {
-				next[i], used[j], matched[i] = old[j], true, true
-				break
-			}
-		}
-	}
-	for i := range labels {
-		if matched[i] {
-			continue
-		}
-		for j := range old {
-			if !used[j] && sameLabelInk(old[j].label, labels[i]) {
-				next[i], used[j], matched[i] = old[j], true, true
-				break
-			}
-		}
-	}
-	j := 0
-	for i := range labels {
-		if matched[i] {
-			continue
-		}
-		for j < len(old) && used[j] {
-			j++
-		}
-		if j < len(old) {
-			next[i], used[j], matched[i] = old[j], true, true
-			j++
-		}
-	}
-	for j := range old {
-		if !used[j] && old[j].visible {
-			s.addDamage(labelBox(&old[j].placed))
-		}
-	}
-	s.labels = next
 	for i := range labels {
 		if err := s.setLabel(&s.labels[i], labels[i]); err != nil {
 			return fmt.Errorf("softscene: label %d: %w", i, err)
@@ -291,8 +240,10 @@ func (s *Scene) setLabels(labels []platform.TextLabel) error {
 	return nil
 }
 
-// labelsAligned reports whether every label keeps the slot of the same name.
 func labelsAligned(old []softLabel, labels []platform.TextLabel) bool {
+	if len(old) != len(labels) {
+		return false
+	}
 	for i := range labels {
 		if old[i].label.Identity != labels[i].Identity {
 			return false
@@ -301,13 +252,80 @@ func labelsAligned(old []softLabel, labels []platform.TextLabel) bool {
 	return true
 }
 
-// sameLabelInk reports whether two labels draw the same pixels, apart from
-// where they are placed and clipped. For text the box only bounds the picture,
-// so a box change does not make the ink differ.
-func sameLabelInk(a, b platform.TextLabel) bool {
+// Reserve identities before matching equal ink so an anonymous label cannot
+// take a named label's picture. Leftover slots can still reuse run storage.
+func (s *Scene) matchLabels(labels []platform.TextLabel) {
+	old := s.labels
+	if len(old) == 0 {
+		if cap(s.spare) > cap(old) {
+			old, s.spare = s.spare, old
+		}
+		s.labels = slices.Grow(old, len(labels))[:len(labels)]
+		return
+	}
+	s.matched = slices.Grow(s.matched[:0], len(labels))[:len(labels)]
+	s.used = slices.Grow(s.used[:0], len(old))[:len(old)]
+	clear(s.matched)
+	clear(s.used)
+	first := 0
+	claim := func(i int, accepts func(*platform.TextLabel) bool) {
+		for first < len(old) && s.used[first] {
+			first++
+		}
+		for j := first; j < len(old); j++ {
+			if !s.used[j] && (accepts == nil || accepts(&old[j].label)) {
+				s.matched[i], s.used[j] = j+1, true
+				return
+			}
+		}
+	}
+	for i := range labels {
+		if id := labels[i].Identity; !id.IsZero() {
+			claim(i, func(l *platform.TextLabel) bool { return l.Identity == id })
+		}
+	}
+	for i := range labels {
+		if s.matched[i] == 0 {
+			claim(i, func(l *platform.TextLabel) bool { return sameLabelInk(l, &labels[i]) })
+		}
+	}
+	for i, pos := range s.matched {
+		if pos == 0 {
+			claim(i, nil)
+		}
+	}
+	for j := range old {
+		if !s.used[j] && old[j].visible {
+			s.addDamage(labelBox(&old[j].placed))
+		}
+	}
+	s.labels = slices.Grow(s.spare[:0], len(labels))[:len(labels)]
+	last := 0
+	for i, pos := range s.matched {
+		if pos == 0 {
+			continue
+		}
+		s.labels[i] = old[pos-1]
+		if s.labels[i].visible {
+			// The later label covers every pixel where this inversion matters.
+			if pos < last {
+				s.addDamage(labelBox(&s.labels[i].placed))
+			}
+			last = max(last, pos)
+		}
+	}
+	clear(old)
+	s.spare = old[:0]
+}
+
+func sameLabelInk(a, b *platform.TextLabel) bool {
 	if len(a.Bitmap) > 0 || len(b.Bitmap) > 0 {
 		return !labelContentChanged(a, b)
 	}
+	return sameTextInk(a, b)
+}
+
+func sameTextInk(a, b *platform.TextLabel) bool {
 	return a.Value == b.Value && a.FontSize == b.FontSize && a.Italic == b.Italic && a.Face == b.Face &&
 		a.Weight == b.Weight && a.Color == b.Color && a.FontGeneration == b.FontGeneration && a.Mono == b.Mono &&
 		a.MonoFace == b.MonoFace && a.CellWidth == b.CellWidth && a.Baseline == b.Baseline &&
@@ -317,7 +335,7 @@ func sameLabelInk(a, b platform.TextLabel) bool {
 func (s *Scene) setLabel(slot *softLabel, next platform.TextLabel) error {
 	previous := slot.placed
 	wasVisible := slot.visible
-	redraw := !slot.hasImage || slot.imageScale != s.Scale || labelContentChanged(slot.label, next) || (len(next.Bitmap) > 0 && bitmapShownChanged(slot.label, next, s.Scale))
+	redraw := !slot.hasImage || slot.imageScale != s.Scale || labelContentChanged(&slot.label, &next) || (len(next.Bitmap) > 0 && bitmapShownChanged(slot.label, next, s.Scale))
 	var have labelImage
 	if !redraw && slot.image.wide {
 		// A line wider than a texture holds is drawn again when its picture, a window of
@@ -346,11 +364,10 @@ func (s *Scene) setLabel(slot *softLabel, next platform.TextLabel) error {
 	switch {
 	case !wasVisible && !slot.visible:
 	case !redraw && wasVisible && slot.visible && slot.placed.X == previous.X && slot.placed.Y == previous.Y && slot.placed.Layer == previous.Layer:
-		// The same picture stays at the same place: only a changed clip exposes
-		// or hides pixels, so the boxes' difference is all that changed.
-		s.addDifference(labelBox(&previous), labelBox(&slot.placed))
-	case redraw || wasVisible != slot.visible || slot.placed.X != previous.X || slot.placed.Y != previous.Y ||
-		slot.placed.Layer != previous.Layer || slot.placed.Clipped != previous.Clipped || slot.placed.Clip != previous.Clip:
+		if previous.Clipped != slot.placed.Clipped || previous.Clip != slot.placed.Clip {
+			s.addDifference(labelBox(&previous), labelBox(&slot.placed))
+		}
+	default:
 		if wasVisible {
 			s.addDamage(labelBox(&previous))
 		}
@@ -376,11 +393,9 @@ func LabelBox(l *raster.Label) render.Scissor { return labelBox(l) }
 // labelContentChanged reports whether the two labels need different pictures.
 // Where a label is and how it is clipped are not in it: scrolling text costs no
 // layout.
-func labelContentChanged(previous, next platform.TextLabel) bool {
-	return previous.Value != next.Value || previous.Width != next.Width || previous.Height != next.Height || previous.FontSize != next.FontSize || previous.Italic != next.Italic || previous.Face != next.Face ||
-		previous.Weight != next.Weight || previous.Color != next.Color || previous.FontGeneration != next.FontGeneration || previous.Mono != next.Mono || previous.MonoFace != next.MonoFace || previous.CellWidth != next.CellWidth ||
-		previous.Baseline != next.Baseline ||
-		!platform.SameTextRuns(previous.Runs, next.Runs) || previous.BitmapID != next.BitmapID || previous.BitmapVersion != next.BitmapVersion ||
+func labelContentChanged(previous, next *platform.TextLabel) bool {
+	return previous.Width != next.Width || previous.Height != next.Height || !sameTextInk(previous, next) ||
+		previous.BitmapID != next.BitmapID || previous.BitmapVersion != next.BitmapVersion ||
 		previous.BitmapWidth != next.BitmapWidth || previous.BitmapHeight != next.BitmapHeight || previous.BitmapStride != next.BitmapStride ||
 		!platform.SameBitmapBytes(previous.Bitmap, next.Bitmap)
 }
@@ -575,4 +590,5 @@ func (s *Scene) Release() {
 // Close releases the pictures.
 func (s *Scene) Close() {
 	s.Canvas, s.Rects, s.labels, s.drawn = nil, nil, nil, nil
+	s.spare, s.matched, s.used = nil, nil, nil
 }
