@@ -463,19 +463,16 @@ func (painter *painter) pointerStep(event platform.PointerEvent) (result gfx.Eve
 	}
 
 	target, captured := painter.pointer.Delivery(gfx.PointerEventKind(event.Kind))
+	delivery := gfx.PointerEvent{
+		Kind: gfx.PointerEventKind(event.Kind), Button: event.Button, Modifiers: gfx.Modifiers(event.Modifiers),
+		X: event.X, Y: event.Y, ScreenX: event.ScreenX, ScreenY: event.ScreenY, Viewport: painter.size, Target: target, Captured: captured,
+		OnSurface: painter.onSurface, ClickCount: event.ClickCount, Device: event.Device, PointerID: event.PointerID,
+	}
 	if painter.onPointer != nil {
-		result = painter.onPointer(gfx.PointerEvent{
-			Kind: gfx.PointerEventKind(event.Kind), Button: event.Button, Modifiers: gfx.Modifiers(event.Modifiers),
-			X: event.X, Y: event.Y, ScreenX: event.ScreenX, ScreenY: event.ScreenY, Viewport: painter.size, Target: target, Captured: captured,
-			ClickCount: event.ClickCount, Device: event.Device, PointerID: event.PointerID,
-		})
+		result = painter.onPointer(delivery)
 	}
 	if !result.Handled && pointerIsDelivered(event.Kind, target, captured) {
-		if painter.deliverPointer(gfx.PointerEvent{
-			Kind: gfx.PointerEventKind(event.Kind), Button: event.Button, Modifiers: gfx.Modifiers(event.Modifiers),
-			X: event.X, Y: event.Y, ScreenX: event.ScreenX, ScreenY: event.ScreenY, Viewport: painter.size, Target: target, Captured: captured,
-			ClickCount: event.ClickCount, Device: event.Device, PointerID: event.PointerID,
-		}) {
+		if painter.deliverPointer(delivery) {
 			result.Handled, result.Repaint = true, true
 		}
 	}
@@ -2149,6 +2146,16 @@ func (painter *painter) syncSemantics(incremental bool) (changed bool) {
 	pendingCount := 0
 	trap := painter.canvas.TrappedFocusScope()
 	canvasHits := painter.canvas.Hits()
+	if cap(hits) == 0 && len(canvasHits) != 0 {
+		controls := 0
+		for i := range canvasHits {
+			h := &canvasHits[i]
+			if !h.Block && !h.MovesWindow && !h.Presentational && !h.IsLabel && !h.Backdrop && (trap.IsZero() || h.Scope == trap) {
+				controls++
+			}
+		}
+		hits = slices.Grow(hits, controls)
+	}
 	// incremental is set when only the hit list changed: the focus, text state
 	// and view are the same, so a control whose hit and label are unchanged
 	// keeps its accessibility node. The paint's hit diff names the few ids
