@@ -1087,12 +1087,17 @@ func (paint *codePaint) row(index int, y float32) {
 	// need new glyph textures on the same frame.
 	labelEnd := paint.lastColumn
 	if !editor.wrap && int(row.cells) > labelEnd {
-		// Limit overdraw in narrow panes to a fraction of the viewport.
-		step := 32
-		if editor.content.Width < 64*paint.cellWidth {
-			step = 8
+		// Both strides share the same alignment. Switch at each row's first
+		// wide boundary so changing stride never invalidates a whole pane.
+		const narrow, wide = 8, 32
+		phase := int(row.line) * 13 // Spread adjacent rows across the wide stride.
+		boundary := paint.firstColumn + 64
+		boundary += (phase - boundary) & (wide - 1)
+		step := wide
+		if labelEnd <= boundary {
+			step = narrow
 		}
-		labelEnd += (int(row.line) - labelEnd) & (step - 1)
+		labelEnd += (phase - labelEnd) & (step - 1)
 	}
 	spec := gridRunSpec{
 		tabWidth: editor.tabWidth, firstColumn: paint.firstColumn, lastColumn: labelEnd,

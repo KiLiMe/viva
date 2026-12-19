@@ -1515,7 +1515,7 @@ func TestCodeEditorResizeStaggersLongRowLabels(t *testing.T) {
 	f := newCodeFixture(strings.Repeat(strings.Repeat("x", 512)+"\n", 8))
 	f.bounds.Height = 400
 	var previous [8]int
-	for cols := 80; cols <= 144; cols++ {
+	for cols := 32; cols <= 144; cols++ {
 		f.bounds.Width = f.widthFor(cols)
 		f.paint()
 		rows, changed := 0, 0
@@ -1533,7 +1533,7 @@ func TestCodeEditorResizeStaggersLongRowLabels(t *testing.T) {
 			previous[rows] = n
 			rows++
 		}
-		if rows != 8 || cols > 80 && changed > 1 {
+		if rows != 8 || cols > 32 && changed > 1 {
 			t.Fatalf("width %d: changed %d of %d rows", cols, changed, rows)
 		}
 	}
