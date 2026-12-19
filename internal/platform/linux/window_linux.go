@@ -423,7 +423,7 @@ func (application *linuxApplication) OpenWindow(config platform.Config) (platfor
 	if state.profile {
 		state.started = time.Now()
 	}
-	win, err := application.openWindow(config)
+	win, err := application.createWindow(config)
 	if err != nil {
 		return nil, err
 	}
@@ -496,7 +496,12 @@ func (application *linuxApplication) OpenWindow(config platform.Config) (platfor
 			return err
 		},
 	}
-	if err := renderer.present(); err != nil {
+	// Keep the window hidden while Vulkan creates its device, pipelines and swapchain.
+	// X11 needs the map request before the first present, including CPU PutImage.
+	if err = win.mapWindow(); err == nil {
+		err = renderer.present()
+	}
+	if err != nil {
 		renderer.close()
 		textInput.close()
 		win.close()
@@ -1649,7 +1654,7 @@ func validateConfig(config platform.Config) error {
 	return nil
 }
 
-func (application *linuxApplication) openWindow(config platform.Config) (*window, error) {
+func (application *linuxApplication) createWindow(config platform.Config) (*window, error) {
 	api, err := loadXCB()
 	if err != nil {
 		return nil, err
@@ -1869,7 +1874,6 @@ func (application *linuxApplication) openWindow(config platform.Config) (*window
 	if config.Maximized && config.WindowMode != platform.WindowPanel && config.WindowMode != platform.WindowPreview && win.frame.stateAtom != 0 {
 		win.requestInitialMaximized()
 	}
-	api.mapWindow(connection, win.id)
 	if api.flush(connection) <= 0 || api.connectionHasError(connection) != 0 {
 		win.close()
 		return nil, fmt.Errorf("linux: create X window")
@@ -2128,4 +2132,12 @@ func (state *linuxWindowState) keyReleased(release *xcbInputEvent) bool {
 		state.router.modifierKeys.release(uint32(release.Detail))
 	}
 	return wanted
+}
+
+func (win *window) mapWindow() error {
+	win.api.mapWindow(win.connection, win.id)
+	if win.api.flush(win.connection) <= 0 || win.api.connectionHasError(win.connection) != 0 {
+		return fmt.Errorf("linux: map X window")
+	}
+	return nil
 }
