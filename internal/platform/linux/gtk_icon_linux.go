@@ -79,37 +79,15 @@ func (w *gtkWindow) setIcon() {
 	}
 }
 
-// placeAtOrigin puts the window where the application asked for its content, on X11. The window
-// manager's frame is not known until the window is shown, so the first time the window has a place
-// the difference between the content and the asked-for origin is corrected once.
+// Static gravity makes the initial X11 position refer to the client area,
+// avoiding a visible second move after the window manager adds its frame.
 func (w *gtkWindow) placeAtOrigin() {
 	config := w.config
 	if !config.HasOrigin || w.app.wayland || (config.WindowMode == platform.WindowPanel || config.WindowMode == platform.WindowNotification) {
 		return
 	}
 	x, y := int32(math.Round(float64(config.Origin.X*w.ratio))), int32(math.Round(float64(config.Origin.Y*w.ratio)))
+	const gdkGravityStatic = 10
+	w.g.windowSetGravity(w.toplevel, gdkGravityStatic)
 	w.g.windowMove(w.toplevel, x, y)
-	w.originPending = true
-}
-
-// correctOrigin runs when the window has a place on screen: it moves the frame by what the
-// decoration added.
-func (w *gtkWindow) correctOrigin() {
-	if !w.originPending || w.closed {
-		return
-	}
-	w.originPending = false
-	window := w.g.widgetGetWindow(w.area)
-	if window == 0 {
-		return
-	}
-	var cx, cy int32
-	w.g.gdkWindowOrigin(window, &cx, &cy)
-	wantX, wantY := int32(math.Round(float64(w.config.Origin.X*w.ratio))), int32(math.Round(float64(w.config.Origin.Y*w.ratio)))
-	if cx == wantX && cy == wantY {
-		return
-	}
-	var fx, fy int32
-	w.g.windowGetPosition(w.toplevel, &fx, &fy)
-	w.g.windowMove(w.toplevel, fx+wantX-cx, fy+wantY-cy)
 }
