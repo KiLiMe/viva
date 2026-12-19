@@ -171,6 +171,11 @@ func (editor *CodeEditor) fitWithFolds(value string, cols int, wrap bool, tabWid
 }
 
 func (editor *CodeEditor) fitWithRepresentations(value string, cols int, wrap bool, tabWidth int, folds []CodeEditorFoldRange, reps []CodeRepresentation) {
+	// An unwrapped row ends at the newline regardless of the viewport. Keep
+	// the column count current for SoftWrapOffsets without rebuilding the index.
+	if !wrap && !editor.wrap {
+		editor.cols = cols
+	}
 	if editor.fitted && editor.cols == cols && editor.wrap == wrap && editor.tabWidth == tabWidth && slices.Equal(editor.foldInput, folds) && slices.Equal(editor.reps, reps) {
 		if editor.text == value || editor.refit(value) {
 			return
