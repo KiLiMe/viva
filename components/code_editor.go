@@ -228,6 +228,10 @@ type CodeEditorSnapshot struct {
 // The zero value is ready. It is not safe for concurrent use, and one CodeEditor
 // serves one editor.
 type CodeEditor struct {
+	// Only the clipped glyph labels keep their wider extent. Layout, input and
+	// scrollbars always use the live viewport. Cap extra work on very wide lines.
+	retainedColumns int
+
 	// The rows of text, for the geometry they were laid out at.
 	text      string
 	cols      int
@@ -527,6 +531,11 @@ func (editor *CodeEditor) Paint(canvas *gfx.Canvas, theme gfx.Theme, bounds gfx.
 		paint.invisibleColor = theme.MutedForeground
 	}
 	paint.lastColumn = paint.firstColumn + cols + 8
+	if editor.wrap {
+		editor.retainedColumns = 0
+	} else {
+		editor.retainedColumns = max(cols, min(editor.retainedColumns, cols+128))
+	}
 	if snapshot.MatchBrackets && selectionStart == selectionEnd && len(selectionRanges) == 0 && !placeholder {
 		if open, closer, ok := text.MatchBracket(value, caret); ok {
 			paint.brackets, paint.bracketsOK = [2]int{open, closer}, true
@@ -1086,6 +1095,9 @@ func (paint *codePaint) row(index int, y float32) {
 	// width changes and stagger their right edges so long lines do not all
 	// need new glyph textures on the same frame.
 	labelEnd := paint.lastColumn
+	if !editor.wrap && inset == 0 {
+		labelEnd = max(labelEnd, paint.firstColumn+editor.retainedColumns+8)
+	}
 	if !editor.wrap && int(row.cells) > labelEnd {
 		// Both strides share the same alignment. Switch at each row's first
 		// wide boundary so changing stride never invalidates a whole pane.

@@ -1538,3 +1538,31 @@ func TestCodeEditorResizeStaggersLongRowLabels(t *testing.T) {
 		}
 	}
 }
+
+func TestCodeEditorResizeRetainsClippedLabels(t *testing.T) {
+	f := newCodeFixture(strings.Repeat(strings.Repeat("x", 512)+"\n", 8))
+	f.bounds.Height = 400
+	var widths [8]int
+	for _, cols := range []int{155, 105, 48, 86, 144, 155, 300, 32} {
+		f.bounds.Width = f.widthFor(cols)
+		f.paint()
+		rows := 0
+		for _, label := range f.canvas.Texts() {
+			if label.RunCount == 0 {
+				continue
+			}
+			n := len(label.Value)
+			if n < cols || n > cols+128+40 {
+				t.Fatalf("%d cells cover %d columns", n, cols)
+			}
+			if cols >= 48 && cols <= 155 && widths[rows] != 0 && widths[rows] != n {
+				t.Fatalf("row %d changed from %d to %d cells at %d columns", rows, widths[rows], n, cols)
+			}
+			widths[rows] = n
+			rows++
+		}
+		if rows != len(widths) {
+			t.Fatalf("got %d visible rows", rows)
+		}
+	}
+}

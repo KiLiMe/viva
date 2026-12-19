@@ -173,3 +173,38 @@ func TestExposureBeforeQueuedResizePresentsOnce(t *testing.T) {
 		}
 	}
 }
+func TestLateQueuedResizeDamage(t *testing.T) {
+	for _, width := range []uint32{640, 800} {
+		r := &fakeWindowRenderer{deviceWidth: width, deviceHeight: 600}
+		property := xcbGenericEvent{ResponseType: xcbPropertyNotify}
+		exp := xcbExposeEvent{ResponseType: xcbExpose, Window: 9}
+		boundary := xcbGenericEvent{ResponseType: xcbConfigureNotify}
+		later := exp
+		q := []unsafe.Pointer{unsafe.Pointer(&exp), unsafe.Pointer(&boundary), unsafe.Pointer(&later)}
+		freed := 0
+		w := &window{id: 9, width: 800, height: 600, api: &xcbAPI{pollForEvent: func(uintptr) unsafe.Pointer {
+			if len(q) == 0 {
+				return nil
+			}
+			e := q[0]
+			q = q[1:]
+			return e
+		}, free: func(e unsafe.Pointer) {
+			if e != unsafe.Pointer(&exp) {
+				t.Fatal("wrong event")
+			}
+			freed++
+		}}}
+		s := &linuxWindowState{win: w, renderer: r}
+		s.holdEvents(unsafe.Pointer(&property))
+		if err := s.resized(); err != nil {
+			t.Fatal(err)
+		}
+		if !s.exposed || freed != 1 || s.readEvent() != unsafe.Pointer(&property) || s.readEvent() != unsafe.Pointer(&boundary) || s.readEvent() != unsafe.Pointer(&later) {
+			t.Fatal("lost event or wrong order")
+		}
+		if _, err := s.handleEvent(unsafe.Pointer(&later)); err != nil || r.count("present") != 2 {
+			t.Fatal("later exposure lost")
+		}
+	}
+}
