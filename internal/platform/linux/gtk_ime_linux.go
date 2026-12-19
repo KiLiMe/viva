@@ -4,7 +4,6 @@ package linux
 
 import (
 	"unicode/utf8"
-	"unsafe"
 
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/internal/platform"
@@ -502,42 +501,32 @@ func (ime *gtkIME) preeditChanged() {
 	ime.apply(event)
 }
 
-// Pango attribute types the input method marks the clause it is converting with.
-const (
-	pangoAttrBackground = 10
-	pangoAttrUnderline  = 11
-)
+type pangoAttribute struct {
+	class      uintptr
+	start, end uint32
+}
 
-// clause is the part of the preedit the input method shows as selected: the clause being
-// converted, which it marks with a background attribute (or, in some modules, a stronger
-// underline). The underline an input method puts under the whole preedit is what marked text is
-// already drawn with.
+// The IM marks the converting clause with a background. Iterators predate
+// Pango 1.44 and borrow the attributes instead of copying the whole list.
 func (ime *gtkIME) clause(attrs uintptr, value string) (text.Range, bool) {
-	list := ime.g.attrListGetAttributes(attrs)
-	defer ime.g.slistFree(list)
-	offsets := make([]int, 0, len(value)+1)
-	for index := range value {
-		offsets = append(offsets, index)
-	}
-	offsets = append(offsets, len(value))
-	runeOf := func(byteIndex uint32) int {
-		for rune, offset := range offsets {
-			if uint32(offset) >= byteIndex {
-				return rune
+	const pangoAttrBackground = 10
+	g := ime.g
+	it := g.attrListIterator(attrs)
+	defer g.attrIteratorDestroy(it)
+	for {
+		if ptr := g.attrIteratorGet(it, pangoAttrBackground); ptr != 0 {
+			attr := (*pangoAttribute)(unsafePointer(ptr))
+			if attr.end > attr.start {
+				// Pango counts UTF-8 bytes and can use UINT_MAX for end of text.
+				limit := uint64(len(value))
+				start, end := min(uint64(attr.start), limit), min(uint64(attr.end), limit)
+				return text.Range{Start: utf8.RuneCountInString(value[:start]), End: utf8.RuneCountInString(value[:end])}, true
 			}
 		}
-		return len(offsets) - 1
-	}
-	for node := list; node != 0; node = *(*uintptr)(unsafe.Add(unsafePointer(node), 8)) {
-		attribute := *(*uintptr)(unsafePointer(node))
-		kind := *(*uint32)(unsafePointer(*(*uintptr)(unsafePointer(attribute))))
-		start := *(*uint32)(unsafe.Add(unsafePointer(attribute), 8))
-		end := *(*uint32)(unsafe.Add(unsafePointer(attribute), 12))
-		if kind == pangoAttrBackground && end > start {
-			return text.Range{Start: runeOf(start), End: runeOf(end)}, true
+		if g.attrIteratorNext(it) == 0 {
+			return text.Range{}, false
 		}
 	}
-	return text.Range{}, false
 }
 
 // apply runs one text event through the field and presents the result.
