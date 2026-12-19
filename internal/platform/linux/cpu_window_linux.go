@@ -15,9 +15,10 @@ import (
 	"github.com/vivaui/viva/internal/scene"
 )
 
-// cpuImageStrip bounds one PutImage request at the same size the cursor picture
-// uses, under any server's request limit.
-const cpuImageStrip = 32 * 1024
+// cpuImageStrip bounds one PutImage request. Larger strips mean fewer requests
+// when a resize damages a tall or wide band, while staying under the X11
+// request limit.
+const cpuImageStrip = 192 * 1024
 
 // cpuWindowRenderer draws a window with the CPU rasterizer when the machine has
 // no usable hardware Vulkan device (ADR 0075). The retained scene tracks the

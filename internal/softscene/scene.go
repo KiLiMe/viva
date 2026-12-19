@@ -112,11 +112,20 @@ func New(text Rasterizer, width, height int, scale float32, clear scene.Color, r
 // DamageAll marks the whole canvas as changed.
 func (s *Scene) DamageAll() { s.Damage.Set(s.Canvas.Bounds()) }
 
+// clipBox keeps the part of a device box inside the canvas.
+func (s *Scene) clipBox(box render.Scissor) render.Scissor {
+	bounds := s.Canvas.Bounds()
+	return render.Scissor{Left: max(box.Left, bounds.Left), Top: max(box.Top, bounds.Top), Right: min(box.Right, bounds.Right), Bottom: min(box.Bottom, bounds.Bottom)}
+}
+
 // addDamage adds a box of device pixels to what must be painted.
 func (s *Scene) addDamage(box render.Scissor) {
-	bounds := s.Canvas.Bounds()
-	box = render.Scissor{Left: max(box.Left, bounds.Left), Top: max(box.Top, bounds.Top), Right: min(box.Right, bounds.Right), Bottom: min(box.Bottom, bounds.Bottom)}
-	s.Damage.Add(box)
+	s.Damage.Add(s.clipBox(box))
+}
+
+// addDifference adds the pixels that only one of two device boxes covers.
+func (s *Scene) addDifference(a, b render.Scissor) {
+	s.Damage.AddDifference(s.clipBox(a), s.clipBox(b))
 }
 
 // Apply takes a frame into the scene and reports whether anything on the canvas
@@ -172,8 +181,10 @@ func (s *Scene) applyRectangles(frame platform.Frame) error {
 		return fmt.Errorf("softscene: invalid rectangle update")
 	}
 	if update.Rebuild {
+		// A rebuilt list usually still shares most shapes with the old one: match them by ID so a
+		// resize or a tree rebuild damages only what actually changed.
+		s.rectangleDamage.AddSuffix(&s.Damage, s.Rects, frame.Rectangles, s.Scale)
 		s.Rects = append(s.Rects[:0], frame.Rectangles...)
-		s.DamageAll()
 		return nil
 	}
 	oldLength, newLength := len(s.Rects), len(frame.Rectangles)
@@ -197,8 +208,7 @@ func (s *Scene) applyRectangles(frame platform.Frame) error {
 			if s.Rects[i] == frame.Rectangles[i] {
 				continue
 			}
-			s.addDamage(raster.Box(&s.Rects[i], s.Scale))
-			s.addDamage(raster.Box(&frame.Rectangles[i], s.Scale))
+			s.rectangleDamage.AddChanged(&s.Damage, &s.Rects[i], &frame.Rectangles[i], s.Scale)
 		}
 	}
 	switch {
@@ -215,23 +225,93 @@ func (s *Scene) applyRectangles(frame platform.Frame) error {
 }
 
 // setLabels replaces the label list. A slot whose label is the same as before
-// keeps its picture.
+// keeps its picture; slots are matched by identity first and by their ink
+// second, so inserting or reordering labels does not redraw the ones that did
+// not change.
 func (s *Scene) setLabels(labels []platform.TextLabel) error {
-	for i := len(labels); i < len(s.labels); i++ {
-		if s.labels[i].visible {
-			s.addDamage(labelBox(&s.labels[i].placed))
+	if len(labels) == len(s.labels) && labelsAligned(s.labels, labels) {
+		for i := range labels {
+			if err := s.setLabel(&s.labels[i], labels[i]); err != nil {
+				return fmt.Errorf("softscene: label %d: %w", i, err)
+			}
+		}
+		return nil
+	}
+	old := s.labels
+	next := make([]softLabel, len(labels))
+	matched := make([]bool, len(labels))
+	used := make([]bool, len(old))
+	for i := range labels {
+		identity := labels[i].Identity
+		if identity.IsZero() {
+			continue
+		}
+		for j := range old {
+			if !used[j] && old[j].label.Identity == identity {
+				next[i], used[j], matched[i] = old[j], true, true
+				break
+			}
 		}
 	}
-	if len(labels) > cap(s.labels) {
-		s.labels = append(s.labels[:cap(s.labels)], make([]softLabel, len(labels)-cap(s.labels))...)
+	for i := range labels {
+		if matched[i] {
+			continue
+		}
+		for j := range old {
+			if !used[j] && sameLabelInk(old[j].label, labels[i]) {
+				next[i], used[j], matched[i] = old[j], true, true
+				break
+			}
+		}
 	}
-	s.labels = s.labels[:len(labels)]
+	j := 0
+	for i := range labels {
+		if matched[i] {
+			continue
+		}
+		for j < len(old) && used[j] {
+			j++
+		}
+		if j < len(old) {
+			next[i], used[j], matched[i] = old[j], true, true
+			j++
+		}
+	}
+	for j := range old {
+		if !used[j] && old[j].visible {
+			s.addDamage(labelBox(&old[j].placed))
+		}
+	}
+	s.labels = next
 	for i := range labels {
 		if err := s.setLabel(&s.labels[i], labels[i]); err != nil {
 			return fmt.Errorf("softscene: label %d: %w", i, err)
 		}
 	}
 	return nil
+}
+
+// labelsAligned reports whether every label keeps the slot of the same name.
+func labelsAligned(old []softLabel, labels []platform.TextLabel) bool {
+	for i := range labels {
+		if old[i].label.Identity != labels[i].Identity {
+			return false
+		}
+	}
+	return true
+}
+
+// sameLabelInk reports whether two labels draw the same pixels, apart from
+// where they are placed and clipped. For text the box only bounds the picture,
+// so a box change does not make the ink differ.
+func sameLabelInk(a, b platform.TextLabel) bool {
+	if len(a.Bitmap) > 0 || len(b.Bitmap) > 0 {
+		return !labelContentChanged(a, b)
+	}
+	return a.Value == b.Value && a.FontSize == b.FontSize && a.Italic == b.Italic && a.Face == b.Face &&
+		a.Weight == b.Weight && a.Color == b.Color && a.FontGeneration == b.FontGeneration && a.Mono == b.Mono &&
+		a.MonoFace == b.MonoFace && a.CellWidth == b.CellWidth && a.Baseline == b.Baseline &&
+		platform.SameTextRuns(a.Runs, b.Runs)
 }
 
 func (s *Scene) setLabel(slot *softLabel, next platform.TextLabel) error {
@@ -265,6 +345,10 @@ func (s *Scene) setLabel(slot *softLabel, next platform.TextLabel) error {
 	}
 	switch {
 	case !wasVisible && !slot.visible:
+	case !redraw && wasVisible && slot.visible && slot.placed.X == previous.X && slot.placed.Y == previous.Y && slot.placed.Layer == previous.Layer:
+		// The same picture stays at the same place: only a changed clip exposes
+		// or hides pixels, so the boxes' difference is all that changed.
+		s.addDifference(labelBox(&previous), labelBox(&slot.placed))
 	case redraw || wasVisible != slot.visible || slot.placed.X != previous.X || slot.placed.Y != previous.Y ||
 		slot.placed.Layer != previous.Layer || slot.placed.Clipped != previous.Clipped || slot.placed.Clip != previous.Clip:
 		if wasVisible {
@@ -309,17 +393,33 @@ func bitmapShownChanged(previous, next platform.TextLabel, scale float32) bool {
 		platform.DeviceExtent(previous.Y, previous.Height, scale) != platform.DeviceExtent(next.Y, next.Height, scale)
 }
 
-// Resize gives the scene a canvas of another device size. Everything is painted
-// again.
+// Resize gives the scene a canvas of another device size. Pixels inside both
+// sizes stay; only newly exposed strips and the parts the scene itself marks
+// changed are painted again. A caller that changes what the scene shows with
+// the size reports that through Apply before or after this call.
 func (s *Scene) Resize(width, height int) error {
 	if width < 1 || height < 1 {
 		return fmt.Errorf("softscene: invalid canvas size %dx%d", width, height)
 	}
-	if width == s.Canvas.Width && height == s.Canvas.Height {
+	oldWidth, oldHeight := s.Canvas.Width, s.Canvas.Height
+	if width == oldWidth && height == oldHeight {
 		return nil
 	}
-	s.Canvas.Resize(width, height)
-	return s.replace()
+	s.Canvas.ResizeKeep(width, height)
+	if err := s.placeLabels(); err != nil {
+		return err
+	}
+	for _, hole := range s.holes {
+		s.addDamage(hole.Box)
+	}
+	s.placeHoles()
+	if width > oldWidth {
+		s.addDamage(render.Scissor{Left: oldWidth, Top: 0, Right: width, Bottom: height})
+	}
+	if height > oldHeight {
+		s.addDamage(render.Scissor{Left: 0, Top: oldHeight, Right: width, Bottom: height})
+	}
+	return nil
 }
 
 // SetScale draws everything at another scale.
@@ -400,12 +500,21 @@ func (s *Scene) RefreshText() error {
 	return s.replace()
 }
 
-// replace places every label again and paints all of the canvas.
-func (s *Scene) replace() error {
+// placeLabels places every label again on the current canvas without
+// rasterizing unchanged pictures.
+func (s *Scene) placeLabels() error {
 	for i := range s.labels {
 		if err := s.setLabel(&s.labels[i], s.labels[i].label); err != nil {
 			return fmt.Errorf("softscene: label %d: %w", i, err)
 		}
+	}
+	return nil
+}
+
+// replace places every label again and paints all of the canvas.
+func (s *Scene) replace() error {
+	if err := s.placeLabels(); err != nil {
+		return err
 	}
 	s.placeHoles()
 	s.DamageAll()

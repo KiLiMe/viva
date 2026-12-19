@@ -49,6 +49,60 @@ func (c *Canvas) Resize(width, height int) {
 	c.Stride, c.Width, c.Height = width*4, width, height
 }
 
+// ResizeKeep makes the canvas width x height, keeping the pixels of the top-left overlap. Pixels
+// outside the old bounds are zeroed. It follows the same storage policy as Resize.
+func (c *Canvas) ResizeKeep(width, height int) {
+	width, height = max(width, 0), max(height, 0)
+	oldWidth, oldHeight := c.Width, c.Height
+	if width == oldWidth && height == oldHeight {
+		return
+	}
+	need := width * height * 4
+	overlapWidth, overlapHeight := min(width, oldWidth), min(height, oldHeight)
+	old := c.Pix
+	copyOverlap := func(dst []byte, oldStride int) {
+		for row := 0; row < overlapHeight; row++ {
+			copy(dst[row*width*4:row*width*4+overlapWidth*4], old[row*oldStride:row*oldStride+overlapWidth*4])
+		}
+	}
+	switch {
+	case cap(c.Pix) > 0 && cap(c.Pix) < need:
+		extra := min(need/4, 4<<20, int(^uint(0)>>1)-need)
+		c.Pix = make([]byte, need, need+extra)
+		copyOverlap(c.Pix, oldWidth*4)
+	case cap(c.Pix) == 0 || cap(c.Pix) > 4*need && cap(c.Pix) > 1<<16:
+		fresh := make([]byte, need)
+		if len(old) > 0 {
+			// Keep the overlap from the old storage before releasing it.
+			for row := 0; row < overlapHeight; row++ {
+				copy(fresh[row*width*4:row*width*4+overlapWidth*4], old[row*oldWidth*4:row*oldWidth*4+overlapWidth*4])
+			}
+		}
+		c.Pix = fresh
+	case width > oldWidth:
+		c.Pix = c.Pix[:need]
+		// Rows move right; copy from the last one down so a row does not overwrite one still to read.
+		for row := overlapHeight - 1; row >= 0; row-- {
+			to, from := row*width*4, row*oldWidth*4
+			copy(c.Pix[to:to+oldWidth*4], old[from:from+oldWidth*4])
+			clear(c.Pix[to+oldWidth*4 : to+width*4])
+		}
+		clear(c.Pix[overlapHeight*width*4:])
+	case width < oldWidth:
+		c.Pix = c.Pix[:need]
+		// Rows move left; copy from the first one up so a row does not overwrite one still to read.
+		for row := 0; row < overlapHeight; row++ {
+			to, from := row*width*4, row*oldWidth*4
+			copy(c.Pix[to:to+width*4], old[from:from+width*4])
+		}
+		clear(c.Pix[overlapHeight*width*4:])
+	default:
+		c.Pix = c.Pix[:need]
+		clear(c.Pix[overlapHeight*width*4:])
+	}
+	c.Stride, c.Width, c.Height = width*4, width, height
+}
+
 // Release gives back the pixel storage and keeps the size: Pix is nil until Resize makes it
 // again. It is for a canvas nothing shows for a while, whose pixels are all drawn again before it
 // is next presented.

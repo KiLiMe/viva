@@ -55,6 +55,12 @@ func rasterizeLabel(text Rasterizer, l platform.TextLabel, scale float32, canvas
 	if l.Width <= 0 || l.Height <= 0 || (l.Value == "" && len(l.Bitmap) == 0) {
 		return labelImage{}, false, nil
 	}
+	// A text label without runs and with a transparent color draws nothing. Hidden
+	// native text fields still cover their control's bounds, so skipping them here
+	// keeps them from costing a picture and damage whenever the window resizes.
+	if len(l.Bitmap) == 0 && len(l.Runs) == 0 && l.Color.Alpha <= 0 {
+		return labelImage{}, false, nil
+	}
 	if len(l.Bitmap) > 0 {
 		width, height := l.BitmapWidth, l.BitmapHeight
 		shownWidth, shownHeight := platform.DeviceExtent(l.X, l.Width, scale), platform.DeviceExtent(l.Y, l.Height, scale)
