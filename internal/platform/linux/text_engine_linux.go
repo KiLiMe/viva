@@ -437,6 +437,24 @@ func (engine *textEngine) CaretFace(value string, style gfx.TextStyle, offset in
 	}
 	engine.mu.Lock()
 	defer engine.mu.Unlock()
+	// A single caret on a long line must not build Pango positions for every
+	// cluster. Each call walks the layout, making the full table quadratic.
+	if len(value) > 1024 {
+		line, err := engine.lineFaceLocked(value, style.Size, style.Weight, style.Italic, style.Face)
+		if err != nil {
+			return engine.reference.Caret(value, style.Size, style.Weight, offset)
+		}
+		at := 0
+		for at < offset && at < len(value) {
+			next := grapheme.Next(value, at)
+			if next > offset {
+				break
+			}
+			at = next
+		}
+		engine.services.layoutGetCursorPos(line.layout, int32(at), &engine.strong, &engine.weak)
+		return float32(engine.strong.X) / pangoScale
+	}
 	line := engine.shapedFace(value, style.Size, style.Weight, style.Italic, style.Face)
 	if line == nil {
 		return engine.reference.Caret(value, style.Size, style.Weight, offset)
