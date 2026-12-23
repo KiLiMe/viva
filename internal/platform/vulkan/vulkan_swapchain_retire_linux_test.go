@@ -189,7 +189,7 @@ func TestSwapchainRetirementCleansFailedRebuild(t *testing.T) {
 					return vkErrorInitializationFailed
 				}
 			case "commands":
-				renderer.api.endCommandBuffer = func(uintptr) int32 { return vkErrorInitializationFailed }
+				renderer.api.allocateCommandBuffers = func(uintptr, *vkCommandBufferAllocateInfo, *uintptr) int32 { return vkErrorInitializationFailed }
 			}
 			if err := renderer.recreateSwapchain(); err == nil {
 				t.Fatal("recreateSwapchain accepted an injected failure")
@@ -274,4 +274,18 @@ func TestSwapchainRetirementReleasesBeforeDevice(t *testing.T) {
 			harness.assertAllDestroyed(t)
 		})
 	}
+}
+
+func TestSwapchainRetirementAfterFailedFirstRecording(t *testing.T) {
+	harness := newSwapchainRetireHarness(t)
+	r := harness.renderer
+	if err := r.recreateSwapchain(); err != nil {
+		t.Fatal(err)
+	}
+	r.api.endCommandBuffer = func(uintptr) int32 { return vkErrorInitializationFailed }
+	if _, err := r.presentOnce(); err == nil {
+		t.Fatal("accepted a failed recording")
+	}
+	r.destroySwapchain()
+	harness.assertAllDestroyed(t)
 }

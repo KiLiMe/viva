@@ -890,3 +890,46 @@ func TestForgottenSurfaceCapabilitiesAreNotUsedByALaterPresent(t *testing.T) {
 		t.Fatalf("recovery used obsolete geometry: queries=%d width=%d recreations=%d", queries, renderer.width, recreations)
 	}
 }
+
+func TestResizeRecordsOnlyAcquiredImageAndCompletesBeforePresent(t *testing.T) {
+	r := newSuboptimalTestRenderer(vkSuccess, vkSuccess, new(int))
+	r.width, r.height = 80, 80
+	r.api.getSwapchainImages = func(_, _ uintptr, count *uint32, images *uintptr) int32 {
+		if images != nil {
+			copy(unsafe.Slice(images, *count), []uintptr{101, 102, 103})
+		}
+		*count = 3
+		return vkSuccess
+	}
+	r.api.allocateCommandBuffers = func(_ uintptr, info *vkCommandBufferAllocateInfo, b *uintptr) int32 {
+		copy(unsafe.Slice(b, info.Count), []uintptr{601, 602, 603, 604})
+		return vkSuccess
+	}
+	var recorded []uintptr
+	r.api.endCommandBuffer = func(b uintptr) int32 { recorded = append(recorded, b); return vkSuccess }
+	var calls []string
+	r.api.waitForFences = func(uintptr, uint32, *uintptr, uint32, uint64) int32 { calls = append(calls, "wait"); return vkSuccess }
+	r.api.queueSubmit = func(uintptr, uint32, *vkSubmitInfo, uintptr) int32 { calls = append(calls, "submit"); return vkSuccess }
+	r.api.queuePresent = func(uintptr, *vkPresentInfo) int32 { calls = append(calls, "present"); return vkSuccess }
+	if err := r.Resize(100, 100); err != nil {
+		t.Fatal(err)
+	}
+	if len(recorded) != 0 {
+		t.Fatalf("recorded unused buffers %v", recorded)
+	}
+	for _, present := range []func() error{r.Present, r.PresentFull} {
+		calls = nil
+		if err := present(); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Present(); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(calls, []string{"wait", "submit", "wait", "present", "wait", "submit", "present"}) {
+			t.Fatalf("frame sequence %v", calls)
+		}
+	}
+	if !slices.Equal(recorded, []uintptr{601}) {
+		t.Fatalf("recorded %v", recorded)
+	}
+}
