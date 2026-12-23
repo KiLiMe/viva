@@ -424,7 +424,7 @@ func (application *linuxApplication) OpenWindow(config platform.Config) (platfor
 	if state.profile {
 		state.started = time.Now()
 	}
-	win, err := application.openWindow(config)
+	win, err := application.createWindow(config)
 	if err != nil {
 		return nil, err
 	}
@@ -496,7 +496,12 @@ func (application *linuxApplication) OpenWindow(config platform.Config) (platfor
 			return err
 		},
 	}
-	if err := renderer.present(); err != nil {
+	// Keep the window hidden while Vulkan creates its device, pipelines and swapchain.
+	// X11 needs the map request before the first present, including CPU PutImage.
+	if err = win.mapWindow(); err == nil {
+		err = renderer.present()
+	}
+	if err != nil {
 		renderer.close()
 		textInput.close()
 		win.close()
@@ -792,7 +797,12 @@ func (state *linuxWindowState) nextEvent() unsafe.Pointer {
 	case xcbMotionNotify:
 		return state.coalesceMotions(event)
 	case xcbConfigureNotify:
-		return state.coalesceConfigures(event)
+		return state.coalesceConfigures(event, nil)
+	case xcbExpose:
+		if e := (*xcbExposeEvent)(event); !state.hidden && e.Window == state.win.id && e.Count == 0 {
+			return state.coalesceConfigures(nil, event)
+		}
+		return event
 	default:
 		return event
 	}
@@ -824,12 +834,28 @@ func (state *linuxWindowState) coalesceMotions(event unsafe.Pointer) unsafe.Poin
 	return event
 }
 
-func (state *linuxWindowState) coalesceConfigures(event unsafe.Pointer) unsafe.Pointer {
+// Damage may precede a resize. Keep one completed exposure until we know
+// whether a queued configure will repaint the window at its new size.
+func (state *linuxWindowState) coalesceConfigures(event, heldExpose unsafe.Pointer) unsafe.Pointer {
 	configure := (*xcbConfigureEvent)(event)
+	target := state.win.id
+	if configure != nil {
+		target = configure.Window
+	}
 	var heldSync unsafe.Pointer
-	var heldExpose unsafe.Pointer
+	consumeSync := func() {
+		if heldSync != nil {
+			state.win.protocolMessage((*xcbClientEvent)(heldSync))
+			state.win.api.free(heldSync)
+			heldSync = nil
+		}
+	}
 	var heldPointers []unsafe.Pointer
 	finish := func(boundary unsafe.Pointer) unsafe.Pointer {
+		if event == nil {
+			state.holdEvents(heldSync, boundary)
+			return heldExpose
+		}
 		if len(heldPointers) == 0 {
 			state.holdEvents(heldExpose, heldSync, boundary)
 		} else {
@@ -849,13 +875,13 @@ func (state *linuxWindowState) coalesceConfigures(event unsafe.Pointer) unsafe.P
 		switch (*xcbGenericEvent)(next).ResponseType & 0x7f {
 		case xcbConfigureNotify:
 			newer := (*xcbConfigureEvent)(next)
-			if newer.Window != configure.Window {
+			if newer.Window != target {
 				return finish(next)
 			}
-			if heldSync != nil {
-				state.win.protocolMessage((*xcbClientEvent)(heldSync))
-				state.win.api.free(heldSync)
-				heldSync = nil
+			consumeSync()
+			if configure == nil {
+				event, configure = next, newer
+				continue
 			}
 			// Only stale positions are obsolete. Enter and Leave change hover
 			// state that no later motion necessarily restores, so they replay
@@ -874,6 +900,9 @@ func (state *linuxWindowState) coalesceConfigures(event unsafe.Pointer) unsafe.P
 			state.win.api.free(next)
 		case xcbExpose:
 			expose := (*xcbExposeEvent)(next)
+			if heldExpose != nil && expose.Count != 0 && (*xcbExposeEvent)(heldExpose).Count == 0 {
+				return finish(next)
+			}
 			if expose.Window == state.win.id {
 				if state.hidden {
 					state.win.api.free(next)
@@ -892,15 +921,15 @@ func (state *linuxWindowState) coalesceConfigures(event unsafe.Pointer) unsafe.P
 			message := (*xcbClientEvent)(next)
 			if message.Window == state.win.id && message.Format == 32 && message.Type == state.win.wmProtocols &&
 				state.win.syncRequestAtom != 0 && binary.LittleEndian.Uint32(message.Data[:4]) == state.win.syncRequestAtom && state.win.syncCounter != nil {
-				if heldSync != nil {
-					state.win.protocolMessage((*xcbClientEvent)(heldSync))
-					state.win.api.free(heldSync)
-				}
+				consumeSync()
 				heldSync = next
 				continue
 			}
 			return finish(next)
 		case xcbMotionNotify, xcbEnterNotify, xcbLeaveNotify:
+			if configure == nil {
+				return finish(next)
+			}
 			input := (*xcbInputEvent)(next)
 			if input.Event == state.win.id {
 				heldPointers = append(heldPointers, next)
@@ -1523,6 +1552,43 @@ func (state *linuxWindowState) handleEvent(event unsafe.Pointer) (bool, error) {
 	return false, nil
 }
 
+// A full resize frame repaints all damage already received for this geometry.
+// XCB may have read more events while querying the surface. Look only before
+// presenting, never after: damage arriving later needs its own repaint.
+func (state *linuxWindowState) collectResizeDamage() bool {
+	const limit = 32
+	replay := make([]unsafe.Pointer, 0, limit)
+	covered := false
+scan:
+	for range limit {
+		if state.held == nil && (state.win.api == nil || state.win.api.pollForEvent == nil) {
+			break
+		}
+		event := state.readEvent()
+		if event == nil {
+			break
+		}
+		kind := (*xcbGenericEvent)(event).ResponseType & 0x7f
+		if kind == xcbExpose && (*xcbExposeEvent)(event).Window == state.win.id {
+			if (*xcbExposeEvent)(event).Count == 0 {
+				covered = true
+			}
+			state.win.api.free(event)
+			continue
+		}
+		replay = append(replay, event)
+		switch kind {
+		case xcbPropertyNotify, xcbMotionNotify, xcbEnterNotify, xcbLeaveNotify:
+			// Replay notifications in their original order. They may separate
+			// the configure from the damage generated by that same resize.
+		default:
+			break scan
+		}
+	}
+	state.holdEvents(replay...)
+	return covered
+}
+
 // resized tells the application the window's logical size, updates the scene
 // and swapchain for the new device size, and presents the frame it answers with.
 func (state *linuxWindowState) resized() error {
@@ -1563,8 +1629,12 @@ func (state *linuxWindowState) resized() error {
 			return err
 		}
 	}
+	covered := state.collectResizeDamage()
 	if err := renderer.present(); err != nil {
 		return err
+	}
+	if covered {
+		state.exposed = true
 	}
 	state.resizeEvents++
 	return nil
@@ -1656,7 +1726,7 @@ func validateConfig(config platform.Config) error {
 	return nil
 }
 
-func (application *linuxApplication) openWindow(config platform.Config) (*window, error) {
+func (application *linuxApplication) createWindow(config platform.Config) (*window, error) {
 	api, err := loadXCB()
 	if err != nil {
 		return nil, err
@@ -1876,12 +1946,19 @@ func (application *linuxApplication) openWindow(config platform.Config) (*window
 	if config.Maximized && config.WindowMode != platform.WindowPanel && config.WindowMode != platform.WindowPreview && win.frame.stateAtom != 0 {
 		win.requestInitialMaximized()
 	}
-	api.mapWindow(connection, win.id)
 	if api.flush(connection) <= 0 || api.connectionHasError(connection) != 0 {
 		win.close()
 		return nil, fmt.Errorf("linux: create X window")
 	}
 	return win, nil
+}
+
+func (win *window) mapWindow() error {
+	win.api.mapWindow(win.connection, win.id)
+	if win.api.flush(win.connection) <= 0 || win.api.connectionHasError(win.connection) != 0 {
+		return fmt.Errorf("linux: map X window")
+	}
+	return nil
 }
 
 func (win *window) postRedraw() {
