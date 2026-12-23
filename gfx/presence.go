@@ -1,6 +1,9 @@
 package gfx
 
-import "math"
+import (
+	"math"
+	"slices"
+)
 
 // Presence describes how one overlay enters and leaves: a dialog fading in and
 // out while it grows from 95% of its size, a menu sliding a few pixels from the
@@ -492,77 +495,75 @@ type ringKey struct {
 	backingRadius, fillRadius float32
 }
 
+// Positions and silhouette edges survive a fade. Color, layer and clip
+// belong to the current frame and are supplied again on replay.
+type ringTriangle struct {
+	points [3]Point
+	edges  uint8
+}
+
 // ringCacheEntry keeps the triangles of one border ring. A fade vectorizes the
 // same geometry on every frame, so the ear clipping is done once instead.
 type ringCacheEntry struct {
 	key       ringKey
-	triangles []Triangle
+	triangles []ringTriangle
 }
 
-// ringCacheCap bounds the retained rings; an overlay uses one or two, and a
-// page that cycles through many distinct borders must not keep them all.
-const ringCacheCap = 8
+// Allow a menu of individually positioned rows to reuse its rounded borders
+// across successive hover frames without evicting the first rows each time.
+const ringCacheCap = 64
 
 func appendRoundedBorderRing(canvas *Canvas, backing, fill Rectangle) {
-	key := ringKey{backing: backing.Bounds, fill: fill.Bounds, backingRadius: backing.Radius, fillRadius: fill.Radius}
-	var cached []Triangle
-	for index := range canvas.rings {
-		if canvas.rings[index].key == key {
-			cached = canvas.rings[index].triangles
-			break
-		}
-	}
-
 	first := len(canvas.triangles)
-	if cached != nil {
-		for _, triangle := range cached {
-			canvas.triangles = append(canvas.triangles, Triangle{
-				Points:  triangle.Points,
-				Color:   backing.Color,
-				Layer:   backing.Layer,
-				ClipOf:  backing.ClipOf,
-				HasClip: backing.HasClip,
-			})
-		}
-	} else {
-		canvas.ringPoints = appendRoundedRectContour(canvas.ringPoints[:0], backing.Bounds, backing.Radius)
-		canvas.ringEnds = append(canvas.ringEnds[:0], int32(len(canvas.ringPoints)))
-		canvas.ringPoints = appendRoundedRectContour(canvas.ringPoints, fill.Bounds, fill.Radius)
-		canvas.ringEnds = append(canvas.ringEnds, int32(len(canvas.ringPoints)))
-		canvas.earClipRings(backing.Color)
-	}
-	last := len(canvas.triangles)
-	for index := first; index < last; index++ {
-		triangle := &canvas.triangles[index]
-		triangle.Layer = backing.Layer
-		triangle.ClipOf, triangle.HasClip = backing.ClipOf, backing.HasClip
-		// The ring takes the place of the backing rectangle, whose own color is
-		// cleared: it is the same paint, so it shares that paint's order.
-		triangle.Order = backing.Order
-	}
-	if cached == nil && last-first > 0 && last-first <= 4096 {
-		entry := ringCacheEntry{key: key, triangles: make([]Triangle, last-first)}
-		for index := range entry.triangles {
-			triangle := canvas.triangles[first+index]
-			entry.triangles[index] = Triangle{Points: triangle.Points}
-		}
-		if len(canvas.rings) >= ringCacheCap {
-			copy(canvas.rings, canvas.rings[1:])
-			canvas.rings = canvas.rings[:len(canvas.rings)-1]
-		}
-		canvas.rings = append(canvas.rings, entry)
-	}
-	if first == last {
+	canvas.appendRingGeometry(ringKey{backing.Bounds, fill.Bounds, backing.Radius, fill.Radius}, backing.Color)
+	ring := canvas.triangles[first:]
+	if len(ring) == 0 {
 		return
 	}
-
-	at := 0
-	for at < first && canvas.triangles[at].Order <= backing.Order {
-		at++
+	// The ring replaces the backing. Keep its clip and its position relative
+	// to primitives painted after the field, even when reusing geometry.
+	for i := range ring {
+		ring[i].Layer, ring[i].Order = backing.Layer, backing.Order
+		ring[i].ClipOf, ring[i].HasClip = backing.ClipOf, backing.HasClip
 	}
-	reverseTriangles(canvas.triangles[at:first])
-	reverseTriangles(canvas.triangles[first:last])
-	reverseTriangles(canvas.triangles[at:last])
+	at := first
+	for at > 0 && canvas.triangles[at-1].Order > backing.Order {
+		at--
+	}
+	if at < first {
+		slices.Reverse(canvas.triangles[at:first])
+		slices.Reverse(ring)
+		slices.Reverse(canvas.triangles[at:])
+	}
+}
+
+func (canvas *Canvas) appendRingGeometry(key ringKey, color Color) {
+	for _, entry := range canvas.rings {
+		if entry.key == key {
+			for _, t := range entry.triangles {
+				canvas.triangles = append(canvas.triangles, Triangle{Points: t.points, EdgeMask: t.edges, Color: color})
+			}
+			return
+		}
+	}
+	first := len(canvas.triangles)
+	canvas.ringPoints = appendRoundedRectContour(canvas.ringPoints[:0], key.backing, key.backingRadius)
+	canvas.ringEnds = append(canvas.ringEnds[:0], int32(len(canvas.ringPoints)))
+	canvas.ringPoints = appendRoundedRectContour(canvas.ringPoints, key.fill, key.fillRadius)
+	canvas.ringEnds = append(canvas.ringEnds, int32(len(canvas.ringPoints)))
+	canvas.earClipRings(color)
+	ring := canvas.triangles[first:]
+	if len(ring) == 0 || len(ring) > 4096 {
+		return
+	}
+	entry := ringCacheEntry{key: key, triangles: make([]ringTriangle, len(ring))}
+	for i, t := range ring {
+		entry.triangles[i] = ringTriangle{points: t.Points, edges: t.EdgeMask}
+	}
+	if len(canvas.rings) == ringCacheCap {
+		canvas.rings = slices.Delete(canvas.rings, 0, 1)
+	}
+	canvas.rings = append(canvas.rings, entry)
 }
 
 func appendRoundedRectContour(points []Point, bounds Rect, radius float32) []Point {
@@ -584,12 +585,6 @@ func appendRoundedRectContour(points []Point, bounds Rect, radius float32) []Poi
 	points = append(points, Point{X: left, Y: bottom - radius}, Point{X: left, Y: top + radius})
 	points = appendArcSweep(points, Point{X: left + radius, Y: top + radius}, float64(radius), math.Pi, 3*math.Pi/2, math.NaN())
 	return append(points, Point{X: left + radius, Y: top})
-}
-
-func reverseTriangles(triangles []Triangle) {
-	for left, right := 0, len(triangles)-1; left < right; left, right = left+1, right-1 {
-		triangles[left], triangles[right] = triangles[right], triangles[left]
-	}
 }
 
 // apply moves and fades the primitives painted since open, which are the group's.
