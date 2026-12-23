@@ -93,3 +93,26 @@ func TestCodeEditorSoftWrapOffsetsSkipFoldedLines(t *testing.T) {
 		}
 	}
 }
+
+func TestUnwrappedResizeKeepsLineIndex(t *testing.T) {
+	fixture := newCodeFixture("    alpha beta gamma\nnext")
+	fixture.snapshot.Wrap = false
+	fixture.bounds.Width = fixture.widthFor(25)
+	fixture.paint()
+	editor := &fixture.editor
+	editor.measureIndents()
+	before := &editor.indents[0]
+	fixture.bounds.Width = fixture.widthFor(8)
+	fixture.paint()
+	if len(editor.indents) == 0 || before != &editor.indents[0] {
+		t.Fatal("width change rebuilt unwrapped line metadata")
+	}
+	if len(editor.SoftWrapOffsets(nil)) == 0 {
+		t.Fatal("wrap preview kept the maximized width")
+	}
+	fixture.snapshot.Wrap = true
+	fixture.paint()
+	if len(editor.rows) <= 2 {
+		t.Fatal("enabling wrapping did not reflow the text")
+	}
+}

@@ -34,6 +34,36 @@ func (f *codeFixture) paint() {
 	f.editor.Paint(&f.canvas, f.theme, f.bounds, f.snapshot)
 }
 
+func TestCodeEditorUsesTextCursorOnlyInContentAndHandInGutters(t *testing.T) {
+	fixture := newCodeFixture("first\nsecond")
+	fixture.snapshot.LineNumbers = true
+	fixture.snapshot.MarkerGutter = true
+	fixture.snapshot.GutterMarkers = []CodeEditorGutterMarker{{Line: 0, ID: gfx.Item(20), Color: gfx.RGB(20, 80, 160)}}
+	fixture.snapshot.FoldMarkers = []CodeEditorFoldMarker{{Line: 0, ID: gfx.Item(21)}}
+	fixture.paint()
+	var textHit, markerHit, foldHit *gfx.Hit
+	for i := range fixture.canvas.Hits() {
+		hit := &fixture.canvas.Hits()[i]
+		switch hit.ID {
+		case fixture.snapshot.ID:
+			textHit = hit
+		case gfx.Item(20):
+			markerHit = hit
+		case gfx.Item(21):
+			foldHit = hit
+		}
+	}
+	if textHit == nil || textHit.Cursor != gfx.PointerCursorText || textHit.Bounds != fixture.bounds {
+		t.Fatalf("text hit = %+v, bounds = %+v", textHit, fixture.bounds)
+	}
+	if markerHit == nil || markerHit.Cursor != gfx.PointerCursorHand {
+		t.Fatalf("marker hit = %+v, want hand cursor", markerHit)
+	}
+	if foldHit == nil || foldHit.Cursor != gfx.PointerCursorHand {
+		t.Fatalf("fold hit = %+v, want hand cursor", foldHit)
+	}
+}
+
 func TestCodeEditorCaretBlinksByDefaultAndStopsWhenInactive(t *testing.T) {
 	fixture := newCodeFixture("hello")
 	var now time.Duration
@@ -655,6 +685,29 @@ func TestCodeEditorItalicHighlightSteadyPaintAllocatesNothing(t *testing.T) {
 	if allocations := testing.AllocsPerRun(100, f.paint); allocations != 0 {
 		t.Fatalf("steady italic paint allocated %g times", allocations)
 	}
+}
+
+func TestCodeEditorHighlightWeightReachesTextRunsAndPreventsMerging(t *testing.T) {
+	fixture := newCodeFixture("abcd")
+	medium, bold := gfx.WeightMedium, gfx.WeightBold
+	fixture.snapshot.Highlight = func(_ string, line string, runs []CodeEditorRun) []CodeEditorRun {
+		return append(runs,
+			CodeEditorRun{Start: 0, End: 2, Color: fixture.theme.Foreground, Weight: medium},
+			CodeEditorRun{Start: 2, End: len(line), Color: fixture.theme.Foreground, Weight: bold},
+		)
+	}
+	fixture.paint()
+	for _, drawn := range fixture.canvas.Texts() {
+		if drawn.Value != "abcd" {
+			continue
+		}
+		runs := fixture.canvas.TextRuns(drawn)
+		if len(runs) != 2 || runs[0].Weight != medium || runs[1].Weight != bold || runs[0].Bytes != 2 || runs[1].Bytes != 2 {
+			t.Fatalf("highlight weights were lost or merged: %+v", runs)
+		}
+		return
+	}
+	t.Fatal("highlighted text was not painted")
 }
 
 func TestCodeEditorHighlightLineReceivesLogicalIndexAfterScrolling(t *testing.T) {
@@ -1509,5 +1562,61 @@ func BenchmarkCodeEditorYAtOffset(b *testing.B) {
 		y, _ := f.editor.YAtOffset(len(value) / 2)
 		f.editor.OffsetAtY(y)
 		f.editor.SetScrollY(y)
+	}
+}
+
+func TestCodeEditorResizeStaggersLongRowLabels(t *testing.T) {
+	f := newCodeFixture(strings.Repeat(strings.Repeat("x", 512)+"\n", 8))
+	f.bounds.Height = 400
+	var previous [8]int
+	for cols := 32; cols <= 144; cols++ {
+		f.bounds.Width = f.widthFor(cols)
+		f.paint()
+		rows, changed := 0, 0
+		for _, label := range f.canvas.Texts() {
+			if label.RunCount == 0 {
+				continue
+			}
+			n := len(label.Value)
+			if n < cols || n > cols+40 {
+				t.Fatalf("%d cells cover %d columns", n, cols)
+			}
+			if n != previous[rows] {
+				changed++
+			}
+			previous[rows] = n
+			rows++
+		}
+		if rows != 8 || cols > 32 && changed > 1 {
+			t.Fatalf("width %d: changed %d of %d rows", cols, changed, rows)
+		}
+	}
+}
+
+func TestCodeEditorResizeRetainsClippedLabels(t *testing.T) {
+	f := newCodeFixture(strings.Repeat(strings.Repeat("x", 512)+"\n", 8))
+	f.bounds.Height = 400
+	var widths [8]int
+	for _, cols := range []int{155, 105, 48, 86, 144, 155, 300, 32} {
+		f.bounds.Width = f.widthFor(cols)
+		f.paint()
+		rows := 0
+		for _, label := range f.canvas.Texts() {
+			if label.RunCount == 0 {
+				continue
+			}
+			n := len(label.Value)
+			if n < cols || n > cols+128+40 {
+				t.Fatalf("%d cells cover %d columns", n, cols)
+			}
+			if cols >= 48 && cols <= 155 && widths[rows] != 0 && widths[rows] != n {
+				t.Fatalf("row %d changed from %d to %d cells at %d columns", rows, widths[rows], n, cols)
+			}
+			widths[rows] = n
+			rows++
+		}
+		if rows != len(widths) {
+			t.Fatalf("got %d visible rows", rows)
+		}
 	}
 }

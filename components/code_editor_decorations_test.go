@@ -415,18 +415,30 @@ func TestCodeEditorOversizedDecorationClipsFoldPaintingAndHits(t *testing.T) {
 			FoldMarkers: []CodeEditorFoldMarker{{Line: 0, ID: fold}},
 			Decorations: &CodeEditorDecorations{GutterWidth: width},
 		})
-		if len(canvas.Triangles()) == 0 {
-			t.Fatal("fixture did not draw the fold chevron")
-		}
-		for _, triangle := range canvas.Triangles() {
-			if !triangle.HasClip || triangle.ClipOf.Width > 0 && triangle.ClipOf.X+triangle.ClipOf.Width > 100 {
-				t.Errorf("width=%v: fold chevron escaped editor: %+v", width, triangle)
-			}
-		}
+		foldHit := false
 		for _, hit := range canvas.Hits() {
-			if hit.ID == fold && hit.Bounds.X+hit.Bounds.Width > 100 {
-				t.Errorf("width=%v: fold hit escaped editor: %+v", width, hit.Bounds)
+			if hit.ID == fold {
+				foldHit = true
+				if hit.Bounds.X+hit.Bounds.Width > 100 {
+					t.Errorf("width=%v: fold hit escaped editor: %+v", width, hit.Bounds)
+				}
 			}
+		}
+		if foldHit != (width == 80) {
+			t.Errorf("width=%v: fold hit visibility = %v", width, foldHit)
+		}
+		foldPainted := false
+		for _, rectangle := range canvas.Rectangles() {
+			if rectangle.Color != gfx.RGB(0, 96, 220) {
+				continue
+			}
+			foldPainted = true
+			if !rectangle.HasClip || rectangle.ClipOf.Width > 0 && min(rectangle.Bounds.X+rectangle.Bounds.Width, rectangle.ClipOf.X+rectangle.ClipOf.Width) > 100 {
+				t.Errorf("width=%v: fold painting escaped editor clip: %+v", width, rectangle)
+			}
+		}
+		if !foldPainted {
+			t.Errorf("width=%v: no fold rectangles were painted", width)
 		}
 		if len(canvas.Clips()) != 0 {
 			t.Fatal("editor left an unbalanced clip")
