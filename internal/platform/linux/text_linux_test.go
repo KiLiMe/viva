@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/vivaui/viva/gfx"
@@ -406,5 +407,64 @@ func TestTheEngineReportsTheFontsBoxDrawingStrokes(t *testing.T) {
 	}
 	if cell.HeavyRule > 0 && at26.HeavyRule <= cell.HeavyRule {
 		t.Errorf("heavy line %v at size 26, %v at size 13, want it to follow the size", at26.HeavyRule, cell.HeavyRule)
+	}
+}
+
+func TestGridTilesMatchColdDrawing(t *testing.T) {
+	s, err := newTextServices()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	l := platform.TextLabel{Mono: true, FontSize: 14, CellWidth: 7.5}
+	col := int32(0)
+	for i, v := range []string{"你", "好", "世", "界", "abc", "你", "好", "🙂", "é", "你", "！"} {
+		n := int32(2)
+		if v == "abc" {
+			n = 3
+		}
+		l.Value += v
+		l.Runs = append(l.Runs, gfx.TextRun{Column: col, Cells: n, Bytes: int32(len(v)), Color: gfx.RGB(80, 155, 220), Italic: i == 3, Ligatures: v == "abc"})
+		col += n
+	}
+	check := func(scale float32, skip int, lcd bool) {
+		t.Helper()
+		draw := func() []byte {
+			t.Helper()
+			s.spans = nil
+			pixels, err := s.draw(l, scale, skip, 167, 32, lcd, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return pixels
+		}
+		got := draw()
+		spans := slices.Clone(s.spans)
+		cached := s.tiles
+		s.tiles = gridTiles{}
+		want := draw()
+		s.tiles = cached
+		if len(cached.entries) == 0 || !bytes.Equal(want, got) || !slices.Equal(spans, s.spans) {
+			t.Fatalf("scale %g lcd %v skip %d size %g", scale, lcd, skip, l.FontSize)
+		}
+	}
+	defer monoMainWeight.Store(monoMainWeight.Swap(400))
+	check(1, 0, false)
+	monoMainWeight.Store(900)
+	check(1, 0, false)
+	monoMainWeight.Store(400)
+	for _, lcd := range []bool{false, true} {
+		for _, scale := range []float32{1, 1.25, 1.5, 1.75, 2} {
+			for _, skip := range []int{0, 3, 17} {
+				l.FontSize = 14
+				l.Runs[1].Color = gfx.RGB(80, 155, 220)
+				check(scale, skip, lcd)
+				check(scale, skip, lcd)
+				l.Runs[1].Color = gfx.RGB(250, 10, 30)
+				check(scale, skip, lcd)
+				l.FontSize = 15
+				check(scale, skip, lcd)
+			}
+		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/vivaui/viva/gfx"
@@ -256,4 +257,29 @@ func BenchmarkEngine(b *testing.B) {
 			engine.Caret(distinct[index%len(distinct)], 14, 0, 12)
 		}
 	})
+}
+
+func TestLongLineCaretSkipsPositionTables(t *testing.T) {
+	engine := newTestEngine(t)
+	value := strings.Repeat("abcdef ", 150) + "a\u0301中文 שלום"
+	offsets := []int{-1, 0, 500, 1050, 1051, 1052, 1053, 1054, len(value), len(value) + 1}
+	positions := make([]float32, len(offsets))
+	for i, offset := range offsets {
+		positions[i] = engine.Caret(value, 13, 0, offset)
+	}
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	line, err := engine.lineLocked(value, 13, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if line.hasTables {
+		t.Fatal("single caret requests built the full position table")
+	}
+	engine.tablesLocked(line, value)
+	for i, offset := range offsets {
+		if want := line.carets[line.boundary(offset)]; positions[i] != want {
+			t.Errorf("at %d: got %v, want %v", offset, positions[i], want)
+		}
+	}
 }
