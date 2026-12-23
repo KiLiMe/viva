@@ -28,20 +28,78 @@ func NewCanvas(width, height int) *Canvas {
 	return c
 }
 
-// Resize makes the canvas width x height, zeroed. It keeps the pixel storage when it is big
-// enough and releases it when the canvas shrinks to under a quarter of it, so a window that was
-// once large does not hold its memory for good.
+// Allow a growing window to absorb nearby sizes without retaining another
+// frame's worth of slack on large displays.
+func growthSlack(need int) int {
+	return min(need/4, 4<<20, int(^uint(0)>>1)-need)
+}
+
+func (c *Canvas) oversized(need int) bool {
+	return cap(c.Pix) > 1<<16 && cap(c.Pix) > 4*need
+}
+
+// Resize clears the canvas and restores tightly packed rows. Retain storage
+// until the visible image falls below a quarter of its size.
 func (c *Canvas) Resize(width, height int) {
 	width, height = max(width, 0), max(height, 0)
 	need := width * height * 4
 	switch {
-	case cap(c.Pix) < need || cap(c.Pix) > 4*need && cap(c.Pix) > 1<<16:
+	case cap(c.Pix) == 0 || c.oversized(need):
 		c.Pix = make([]byte, need)
+	case cap(c.Pix) < need:
+		c.Pix = make([]byte, need, need+growthSlack(need))
 	default:
 		c.Pix = c.Pix[:need]
 		clear(c.Pix)
 	}
 	c.Stride, c.Width, c.Height = width*4, width, height
+}
+
+// ResizeKeep preserves the top-left overlap and clears newly visible pixels.
+// During a horizontal drag the visible width changes on almost every frame.
+// Keep row starts fixed while the new size fits, so a small change doesn't
+// require moving the entire image. Padding is never part of the visible image.
+func (c *Canvas) ResizeKeep(width, height int) {
+	width, height = max(width, 0), max(height, 0)
+	if width == c.Width && height == c.Height && c.Pix != nil {
+		return
+	}
+	rowBytes := width * 4
+	need := rowBytes * height
+	if need == 0 || c.Pix == nil {
+		c.Resize(width, height)
+		return
+	}
+	rows := min(c.Height, height)
+	if !c.oversized(need) && rowBytes <= c.Stride && height <= cap(c.Pix)/c.Stride {
+		c.Pix = c.Pix[:height*c.Stride]
+		if width > c.Width {
+			for y := range rows {
+				start := y * c.Stride
+				clear(c.Pix[start+c.Width*4 : start+rowBytes])
+			}
+		}
+		clear(c.Pix[rows*c.Stride:])
+	} else {
+		// Share the existing growth allowance between wider rows and extra rows.
+		// A vertical drag alone can keep tightly packed rows for direct uploads.
+		extra := growthSlack(need)
+		stride := rowBytes
+		if width > c.Width {
+			padding := extra / height
+			if height != c.Height {
+				padding /= 2
+			}
+			stride += padding &^ 3
+		}
+		next := make([]byte, stride*height, need+extra)
+		n := min(width, c.Width) * 4
+		for y := range rows {
+			copy(next[y*stride:y*stride+n], c.Pix[y*c.Stride:y*c.Stride+n])
+		}
+		c.Pix, c.Stride = next, stride
+	}
+	c.Width, c.Height = width, height
 }
 
 // Release gives back the pixel storage and keeps the size: Pix is nil until Resize makes it

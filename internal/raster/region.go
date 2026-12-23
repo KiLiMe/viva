@@ -1,11 +1,14 @@
 package raster
 
-import "github.com/vivaui/viva/internal/render"
+import (
+	"slices"
 
-// RegionRects is the most rectangles a Region keeps. Each rectangle costs a pass
-// over the scene when it is drawn and a request when it is presented, so the
-// set stays small; a fifth change joins the rectangle it grows least.
-const RegionRects = 4
+	"github.com/vivaui/viva/internal/render"
+)
+
+// RegionRects is how many rectangles a Region keeps. Each rectangle costs a
+// pass over the scene when drawn and a request when presented.
+const RegionRects = 64
 
 // regionWholePercent is how much of the canvas, in percent, a region may cover
 // before it is drawn whole: beyond it the pixels left out save less than the
@@ -59,43 +62,91 @@ func (r *Region) Bounds() render.Scissor {
 	return bounds
 }
 
-// Add adds the pixels of box. A rectangle it overlaps, or meets along a whole
-// side, joins it, so the rectangles stay disjoint and no pixel is drawn twice;
-// when the region is full, box joins the rectangle whose bounding box grows the
-// least.
+// A few extra pixels cost less than another pass over all shapes. Restrict
+// this allowance to touching boxes so distant changes stay separate.
+const mergeSlackPixels = 128
+
+// Add keeps the region disjoint, merging touching boxes when the extra
+// coverage costs less than another scene traversal.
 func (r *Region) Add(box render.Scissor) {
 	if empty(box) {
 		return
 	}
-	for {
-		joined := false
-		for index := 0; index < r.count; index++ {
-			other := r.rects[index]
-			if !empty(intersect(other, box)) || area(unionBox(other, box)) == area(other)+area(box) {
-				box = unionBox(other, box)
-				r.remove(index)
-				joined = true
-				break
+	overlaps := false
+	for i := 0; i < r.count; {
+		other := r.rects[i]
+		common := intersect(other, box)
+		if common == box {
+			return
+		}
+		if common == other {
+			r.remove(i)
+			continue
+		}
+		if common.Left <= common.Right && common.Top <= common.Bottom {
+			joined := unionBox(other, box)
+			if area(joined)-area(other)-area(box)+area(common) <= mergeSlackPixels {
+				box = joined
+				r.remove(i)
+				// Growth can bring an earlier rectangle within the merge allowance.
+				i, overlaps = 0, false
+				continue
 			}
+			overlaps = overlaps || !empty(common)
 		}
-		if !joined {
-			break
-		}
+		i++
 	}
-	if r.count < RegionRects {
+	if !overlaps && r.count < RegionRects {
 		r.rects[r.count] = box
 		r.count++
 		return
 	}
-	best, growth := 0, -1
-	for index, other := range r.rects[:r.count] {
-		if grown := area(unionBox(other, box)) - area(other) - area(box); growth < 0 || grown < growth {
-			best, growth = index, grown
-		}
+	r.splitAndCompact(box)
+}
+
+func (r *Region) splitAndCompact(box render.Scissor) {
+	// Cutting around box leaves at most four strips per existing rectangle.
+	var scratch [4*RegionRects + 1]render.Scissor
+	parts := scratch[:0]
+	for _, other := range r.Rects() {
+		parts = appendOutside(parts, other, box)
 	}
-	box = unionBox(r.rects[best], box)
-	r.remove(best)
-	r.Add(box)
+	parts = append(parts, box)
+	r.count = copy(r.rects[:], compactParts(parts, RegionRects))
+}
+
+// compactParts merges parts until at most limit remain, each time joining the
+// pair whose bounding box adds the fewest pixels and absorbing the parts that
+// box now covers.
+func compactParts(parts []render.Scissor, limit int) []render.Scissor {
+	for len(parts) > limit {
+		bestI, bestJ, bestGrowth := 0, 1, -1
+		for i := range parts {
+			for j := i + 1; j < len(parts); j++ {
+				grown := area(unionBox(parts[i], parts[j])) - area(parts[i]) - area(parts[j])
+				if bestGrowth < 0 || grown < bestGrowth {
+					bestI, bestJ, bestGrowth = i, j, grown
+				}
+			}
+		}
+		merged := unionBox(parts[bestI], parts[bestJ])
+		parts = slices.Delete(parts, bestJ, bestJ+1)
+		parts = slices.Delete(parts, bestI, bestI+1)
+		// A bounding box can now intersect a third part. Absorb it and
+		// check again so translucent pixels are never composited twice.
+		for i := 0; i < len(parts); {
+			if empty(intersect(merged, parts[i])) {
+				i++
+				continue
+			}
+			merged = unionBox(merged, parts[i])
+			parts[i] = parts[len(parts)-1]
+			parts = parts[:len(parts)-1]
+			i = 0
+		}
+		parts = append(parts, merged)
+	}
+	return parts
 }
 
 // AddRegion adds the pixels of another region.
@@ -105,20 +156,65 @@ func (r *Region) AddRegion(other *Region) {
 	}
 }
 
+// AddDifference adds the pixels of a and b that are not in both. The part two
+// rectangles share is not damaged: where the same paint covered both versions
+// of a shape, the retained pixels already show it.
+func (r *Region) AddDifference(a, b render.Scissor) {
+	var strips [8]render.Scissor
+	parts := appendOutside(strips[:0], a, b)
+	for _, part := range appendOutside(parts, b, a) {
+		r.Add(part)
+	}
+}
+
+func appendOutside(parts []render.Scissor, box, keep render.Scissor) []render.Scissor {
+	common := intersect(box, keep)
+	if empty(common) {
+		return append(parts, box)
+	}
+	if box.Top < common.Top {
+		parts = append(parts, render.Scissor{Left: box.Left, Top: box.Top, Right: box.Right, Bottom: common.Top})
+	}
+	if common.Bottom < box.Bottom {
+		parts = append(parts, render.Scissor{Left: box.Left, Top: common.Bottom, Right: box.Right, Bottom: box.Bottom})
+	}
+	if box.Left < common.Left {
+		parts = append(parts, render.Scissor{Left: box.Left, Top: common.Top, Right: common.Left, Bottom: common.Bottom})
+	}
+	if common.Right < box.Right {
+		parts = append(parts, render.Scissor{Left: common.Right, Top: common.Top, Right: box.Right, Bottom: common.Bottom})
+	}
+	return parts
+}
+
 // Limit keeps the region inside bounds, and makes it all of bounds when it
 // covers so much of them that drawing the rectangles one by one would cost more
 // than drawing everything once.
 func (r *Region) Limit(bounds render.Scissor) {
-	kept := 0
+	kept, painted := 0, 0
 	for _, box := range r.rects[:r.count] {
 		if box = intersect(box, bounds); !empty(box) {
 			r.rects[kept] = box
 			kept++
+			painted += area(box)
 		}
 	}
 	r.count = kept
-	if kept > 0 && !empty(bounds) && r.Area()*100 >= area(bounds)*regionWholePercent {
+	if kept == 0 {
+		return
+	}
+
+	if painted*100 >= area(bounds)*regionWholePercent {
 		r.rects[0], r.count = bounds, 1
+		return
+	}
+	// An animated popup can fragment into many thin strips even though nearly
+	// its entire footprint changes. Keep sparse L-shaped resize bands separate.
+	if kept >= 4 {
+		box := r.Bounds()
+		if painted*10 >= area(box)*9 {
+			r.rects[0], r.count = box, 1
+		}
 	}
 }
 

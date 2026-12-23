@@ -205,6 +205,17 @@ func drawTriangle(c *Canvas, area render.Scissor, rc *render.Rectangle, scale fl
 	ax, ay := pts[0].X, pts[0].Y
 	bx, by := pts[1].X, pts[1].Y
 	cx, cy := pts[2].X, pts[2].Y
+	ps := 1 / scale
+	lowX := min(ax, min(bx, cx)) - 0.5*ps
+	lowY := min(ay, min(by, cy)) - 0.5*ps
+	highX := max(ax, max(bx, cx)) + 0.5*ps
+	highY := max(ay, max(by, cy)) + 0.5*ps
+	// Most triangles in a retained scene are outside a small update. Use
+	// the same pixel-center test as the inner loop before preparing edges.
+	if (float32(area.Top)+0.5)*ps > highY || (float32(area.Bottom-1)+0.5)*ps < lowY ||
+		(float32(area.Left)+0.5)*ps > highX || (float32(area.Right-1)+0.5)*ps < lowX {
+		return
+	}
 	abx, aby, acx, acy := bx-ax, by-ay, cx-ax, cy-ay
 	bcx, bcy := cx-bx, cy-by
 	area2 := cross2(abx, aby, acx, acy)
@@ -214,18 +225,13 @@ func drawTriangle(c *Canvas, area render.Scissor, rc *render.Rectangle, scale fl
 	}
 	edgeMask := uint32(rc.EdgeMask & 7)
 	bounded := edgeMask != 7 || abs32(area2) < longest2*0.125
-	ps := 1 / scale
-	lowX := min(ax, min(bx, cx)) - 0.5*ps
-	lowY := min(ay, min(by, cy)) - 0.5*ps
-	highX := max(ax, max(bx, cx)) + 0.5*ps
-	highY := max(ay, max(by, cy)) + 0.5*ps
-	box := intersect(area, triangleBox(&pts, scale))
+	box := intersect(area, trianglePixelBox(lowX, lowY, highX, highY, scale))
 	if empty(box) {
 		return
 	}
 	colors := rc.VertexColors()
 	orientation := float32(-1)
-	if cross2(bx-ax, by-ay, cx-ax, cy-ay) > 0 {
+	if area2 > 0 {
 		orientation = 1
 	}
 	coveragePoints, coverageFlags := pts, rc.EdgeMask
@@ -387,6 +393,10 @@ func triangleBox(pts *[3]scene.Point, scale float32) render.Scissor {
 	lowY := min(pts[0].Y, min(pts[1].Y, pts[2].Y)) - 0.5*ps
 	highX := max(pts[0].X, max(pts[1].X, pts[2].X)) + 0.5*ps
 	highY := max(pts[0].Y, max(pts[1].Y, pts[2].Y)) + 0.5*ps
+	return trianglePixelBox(lowX, lowY, highX, highY, scale)
+}
+
+func trianglePixelBox(lowX, lowY, highX, highY, scale float32) render.Scissor {
 	return render.Scissor{
 		Left: int(math.Ceil(float64(lowX*scale) - 0.5)), Top: int(math.Ceil(float64(lowY*scale) - 0.5)),
 		Right: int(math.Floor(float64(highX*scale)-0.5)) + 1, Bottom: int(math.Floor(float64(highY*scale)-0.5)) + 1,

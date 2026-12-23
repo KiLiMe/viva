@@ -59,9 +59,11 @@ type Scene struct {
 	// Clear is the color the canvas is cleared to before it is painted.
 	Clear scene.Color
 
-	Rects  []render.Rectangle
-	labels []softLabel
-	shift  *labelShift
+	Rects   []render.Rectangle
+	labels  []softLabel
+	matched []int // one-based old positions, zero for a new label
+	used    []bool
+	shift   *labelShift
 	// Views are the places native views fill; holes are the same in device pixels.
 	Views []platform.NativeView
 	// overlay is a picture drawn after the frame's own content in its layer: a
@@ -126,11 +128,20 @@ func (s *Scene) cancelMove() {
 	}
 }
 
+// clipBox keeps the part of a device box inside the canvas.
+func (s *Scene) clipBox(box render.Scissor) render.Scissor {
+	bounds := s.Canvas.Bounds()
+	return render.Scissor{Left: max(box.Left, bounds.Left), Top: max(box.Top, bounds.Top), Right: min(box.Right, bounds.Right), Bottom: min(box.Bottom, bounds.Bottom)}
+}
+
 // addDamage adds a box of device pixels to what must be painted.
 func (s *Scene) addDamage(box render.Scissor) {
-	bounds := s.Canvas.Bounds()
-	box = render.Scissor{Left: max(box.Left, bounds.Left), Top: max(box.Top, bounds.Top), Right: min(box.Right, bounds.Right), Bottom: min(box.Bottom, bounds.Bottom)}
-	s.Damage.Add(box)
+	s.Damage.Add(s.clipBox(box))
+}
+
+// addDifference adds the pixels that only one of two device boxes covers.
+func (s *Scene) addDifference(a, b render.Scissor) {
+	s.Damage.AddDifference(s.clipBox(a), s.clipBox(b))
 }
 
 // Apply takes a frame into the scene and reports whether anything on the canvas
@@ -197,8 +208,11 @@ func (s *Scene) applyRectangles(frame platform.Frame) error {
 		return fmt.Errorf("softscene: invalid rectangle update")
 	}
 	if update.Rebuild {
+		// A rebuilt list usually still shares most shapes with the old one: match them by ID so a
+		// resize or a tree rebuild damages only what actually changed.
+		s.order.reset(0)
+		s.rectangleDamage.AddSuffixWithOrder(&s.Damage, s.Rects, frame.Rectangles, s.Scale, s.order.match)
 		s.Rects = append(s.Rects[:0], frame.Rectangles...)
-		s.DamageAll()
 		return nil
 	}
 	oldLength, newLength := len(s.Rects), len(frame.Rectangles)
@@ -223,8 +237,7 @@ func (s *Scene) applyRectangles(frame platform.Frame) error {
 			if s.Rects[i] == frame.Rectangles[i] {
 				continue
 			}
-			s.addDamage(raster.Box(&s.Rects[i], s.Scale))
-			s.addDamage(raster.Box(&frame.Rectangles[i], s.Scale))
+			s.rectangleDamage.AddChanged(&s.Damage, &s.Rects[i], &frame.Rectangles[i], s.Scale)
 		}
 	}
 	switch {
@@ -237,6 +250,9 @@ func (s *Scene) applyRectangles(frame platform.Frame) error {
 	default:
 		copy(s.Rects[update.First:update.First+update.Count], frame.Rectangles[update.First:update.First+update.Count])
 	}
+	// Rectangle damage may extend outside the canvas; clip it now so a shape
+	// moving entirely off-canvas does not leave the scene pending.
+	s.Damage.Limit(s.Canvas.Bounds())
 	return nil
 }
 
@@ -295,7 +311,6 @@ func (o *shapeOrder) crossed(before, after uint32) bool {
 // labelShift borrows immutable text pictures for one update. The destination
 // slots keep their own old placement and paint order for damage tracking.
 type labelShift struct {
-	index    map[gfx.TextIdentity]int
 	pictures []labelImage
 	move     scroll
 	spare    [4][]byte
@@ -303,48 +318,151 @@ type labelShift struct {
 }
 
 // shiftedPictures resolves moves before replacing any runs or retiring slots.
-// An identity is only a candidate: the text and all raster inputs must match.
-// Wide text depends on the viewport, and bitmaps on fractional placement.
+// Matching by identity first and ink second only proposes a picture: the text
+// and all raster inputs must match. Wide text depends on the viewport, and
+// bitmaps on fractional placement.
 func (s *Scene) shiftedPictures(labels []platform.TextLabel) []labelImage {
 	if len(s.labels) == 0 {
 		return nil
+	}
+	if !labelsAligned(s.labels, labels) {
+		s.matchLabels(labels)
+	} else {
+		s.matched = s.matched[:0]
 	}
 	var pictures []labelImage
 	canMove := !s.Pending() && !s.hasOverlay && len(s.holes) == 0 && len(s.drawn) > 0
 	for i := range labels {
 		next := &labels[i]
-		if next.Identity.IsZero() || len(next.Bitmap) != 0 || i < len(s.labels) && s.labels[i].label.Identity == next.Identity {
+		if len(next.Bitmap) != 0 {
+			continue
+		}
+		if i < len(s.labels) && s.labels[i].label.Identity == next.Identity && (!next.Identity.IsZero() || sameLabelInk(&s.labels[i].label, next)) {
+			continue
+		}
+		j := -1
+		if i < len(s.matched) && s.matched[i] != 0 {
+			j = s.matched[i] - 1
+		}
+		if j < 0 || j >= len(s.labels) || j == i {
+			continue
+		}
+		old := &s.labels[j]
+		if old.label.Identity != next.Identity {
+			// Upstream keeps a picture only for the same identity; anonymous
+			// labels may borrow one whose ink matches.
+			if !next.Identity.IsZero() || !old.label.Identity.IsZero() || !sameLabelInk(&old.label, next) {
+				continue
+			}
+		}
+		if !old.hasImage || old.imageScale != s.Scale || old.image.wide || len(old.label.Bitmap) != 0 || labelContentChanged(&old.label, next) {
 			continue
 		}
 		if pictures == nil {
 			if s.shift == nil {
-				s.shift = &labelShift{index: make(map[gfx.TextIdentity]int, len(s.labels))}
-			}
-			for j := range s.labels {
-				old := &s.labels[j]
-				if !old.label.Identity.IsZero() && old.hasImage && old.imageScale == s.Scale && !old.image.wide && len(old.label.Bitmap) == 0 {
-					s.shift.index[old.label.Identity] = j
-				}
+				s.shift = &labelShift{}
 			}
 			if cap(s.shift.pictures) < len(labels) {
 				s.shift.pictures = make([]labelImage, len(labels))
 			}
 			pictures = s.shift.pictures[:len(labels)]
 		}
-		if j, ok := s.shift.index[next.Identity]; ok && !labelContentChanged(s.labels[j].label, *next) {
-			pictures[i] = s.labels[j].image
-			if canMove && s.labels[j].visible {
-				placed, visible := placeLabel(*next, s.Scale, pictures[i], s.Canvas.Width, s.Canvas.Height)
-				if visible {
-					s.shift.move.include(s.labels[j].placed, placed, s.Canvas.Bounds())
-				}
+		pictures[i] = old.image
+		if canMove && old.visible {
+			placed, visible := placeLabel(*next, s.Scale, pictures[i], s.Canvas.Width, s.Canvas.Height)
+			if visible {
+				s.shift.move.include(old.placed, placed, s.Canvas.Bounds())
 			}
 		}
 	}
-	if pictures != nil {
-		clear(s.shift.index)
-	}
 	return pictures
+}
+
+// labelsAligned reports whether every label keeps its slot: identities match
+// and anonymous labels keep the same ink, so no slot borrows another picture.
+func labelsAligned(old []softLabel, labels []platform.TextLabel) bool {
+	if len(old) != len(labels) {
+		return false
+	}
+	for i := range labels {
+		if old[i].label.Identity != labels[i].Identity {
+			return false
+		}
+		if labels[i].Identity.IsZero() && !sameLabelInk(&old[i].label, &labels[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// matchLabels reserves identities before matching equal ink so an anonymous
+// label cannot take a named label's picture. Leftover slots can still reuse
+// run storage. matched holds one-based old positions.
+func (s *Scene) matchLabels(labels []platform.TextLabel) {
+	old := s.labels
+	s.matched = slices.Grow(s.matched[:0], len(labels))[:len(labels)]
+	s.used = slices.Grow(s.used[:0], len(old))[:len(old)]
+	clear(s.matched)
+	clear(s.used)
+	first := 0
+	for i := range labels {
+		id := labels[i].Identity
+		if id.IsZero() {
+			continue
+		}
+		for first < len(old) && s.used[first] {
+			first++
+		}
+		for j := first; j < len(old); j++ {
+			if !s.used[j] && old[j].label.Identity == id {
+				s.matched[i], s.used[j] = j+1, true
+				break
+			}
+		}
+	}
+	for i := range labels {
+		if s.matched[i] != 0 || !labels[i].Identity.IsZero() {
+			continue
+		}
+		for first < len(old) && s.used[first] {
+			first++
+		}
+		for j := first; j < len(old); j++ {
+			if !s.used[j] && old[j].label.Identity.IsZero() && sameLabelInk(&old[j].label, &labels[i]) {
+				s.matched[i], s.used[j] = j+1, true
+				break
+			}
+		}
+	}
+	for i := range labels {
+		if s.matched[i] != 0 {
+			continue
+		}
+		for first < len(old) && s.used[first] {
+			first++
+		}
+		if first < len(old) {
+			s.matched[i], s.used[first] = first+1, true
+			first++
+		}
+	}
+}
+
+// sameLabelInk reports whether two labels draw the same pixels, apart from
+// where they are placed and clipped. For text the box only bounds the picture,
+// so a box change does not make the ink differ.
+func sameLabelInk(a, b *platform.TextLabel) bool {
+	if len(a.Bitmap) > 0 || len(b.Bitmap) > 0 {
+		return !labelContentChanged(a, b)
+	}
+	return sameTextInk(a, b)
+}
+
+func sameTextInk(a, b *platform.TextLabel) bool {
+	return a.Value == b.Value && a.FontSize == b.FontSize && a.Italic == b.Italic && a.Face == b.Face &&
+		a.Weight == b.Weight && a.Color == b.Color && a.FontGeneration == b.FontGeneration && a.Mono == b.Mono &&
+		a.MonoFace == b.MonoFace && a.CellWidth == b.CellWidth && a.Baseline == b.Baseline &&
+		platform.SameTextRuns(a.Runs, b.Runs)
 }
 
 // setLabels replaces the label list. A slot whose label is the same as before
@@ -397,7 +515,7 @@ func (s *Scene) setOrderedLabels(labels []platform.TextLabel, order *shapeOrder)
 func (s *Scene) setLabel(slot *softLabel, next platform.TextLabel, reuse *labelImage, order *shapeOrder) error {
 	previous := slot.placed
 	wasVisible := slot.visible
-	redraw := !slot.hasImage || slot.imageScale != s.Scale || labelContentChanged(slot.label, next) || (len(next.Bitmap) > 0 && bitmapShownChanged(slot.label, next, s.Scale))
+	redraw := !slot.hasImage || slot.imageScale != s.Scale || labelContentChanged(&slot.label, &next) || (len(next.Bitmap) > 0 && bitmapShownChanged(slot.label, next, s.Scale))
 	var have labelImage
 	if !redraw && slot.image.wide {
 		// A line wider than a texture holds is drawn again when its picture, a window of
@@ -429,9 +547,14 @@ func (s *Scene) setLabel(slot *softLabel, next platform.TextLabel, reuse *labelI
 	}
 	switch {
 	case !wasVisible && !slot.visible:
-	case redraw || wasVisible != slot.visible || slot.placed.X != previous.X || slot.placed.Y != previous.Y ||
-		order.crossed(previous.ShapesBefore, slot.placed.ShapesBefore) || slot.placed.Radius != previous.Radius || slot.placed.Fade != previous.Fade ||
-		slot.placed.Layer != previous.Layer || slot.placed.Clipped != previous.Clipped || slot.placed.Clip != previous.Clip:
+	case !redraw && wasVisible && slot.visible && slot.placed.X == previous.X && slot.placed.Y == previous.Y && slot.placed.Layer == previous.Layer &&
+		slot.placed.Radius == previous.Radius && slot.placed.Fade == previous.Fade && !order.crossed(previous.ShapesBefore, slot.placed.ShapesBefore):
+		// The same picture stays at the same place: only a changed clip exposes
+		// or hides pixels, so the boxes' difference is all that changed.
+		if previous.Clipped != slot.placed.Clipped || previous.Clip != slot.placed.Clip {
+			s.addDifference(labelBox(&previous), labelBox(&slot.placed))
+		}
+	default:
 		if wasVisible {
 			s.addDamage(labelBox(&previous))
 		}
@@ -457,11 +580,9 @@ func LabelBox(l *raster.Label) render.Scissor { return labelBox(l) }
 // labelContentChanged reports whether the two labels need different pictures.
 // Where a label is and how it is clipped are not in it: scrolling text costs no
 // layout.
-func labelContentChanged(previous, next platform.TextLabel) bool {
-	return previous.Value != next.Value || previous.Width != next.Width || previous.Height != next.Height || previous.FontSize != next.FontSize || previous.Italic != next.Italic || previous.Face != next.Face ||
-		previous.Weight != next.Weight || previous.Color != next.Color || previous.FontGeneration != next.FontGeneration || previous.Mono != next.Mono || previous.MonoFace != next.MonoFace || previous.CellWidth != next.CellWidth ||
-		previous.Baseline != next.Baseline ||
-		!platform.SameTextRuns(previous.Runs, next.Runs) || previous.BitmapID != next.BitmapID || previous.BitmapVersion != next.BitmapVersion ||
+func labelContentChanged(previous, next *platform.TextLabel) bool {
+	return previous.Width != next.Width || previous.Height != next.Height || !sameTextInk(previous, next) ||
+		previous.BitmapID != next.BitmapID || previous.BitmapVersion != next.BitmapVersion ||
 		previous.BitmapWidth != next.BitmapWidth || previous.BitmapHeight != next.BitmapHeight || previous.BitmapStride != next.BitmapStride ||
 		!platform.SameBitmapBytes(previous.Bitmap, next.Bitmap)
 }
@@ -474,17 +595,34 @@ func bitmapShownChanged(previous, next platform.TextLabel, scale float32) bool {
 		platform.DeviceExtent(previous.Y, previous.Height, scale) != platform.DeviceExtent(next.Y, next.Height, scale)
 }
 
-// Resize gives the scene a canvas of another device size. Everything is painted
-// again.
+// Resize gives the scene a canvas of another device size. Pixels inside both
+// sizes stay; only newly exposed strips and the parts the scene itself marks
+// changed are painted again. A caller that changes what the scene shows with
+// the size reports that through Apply before or after this call.
 func (s *Scene) Resize(width, height int) error {
 	if width < 1 || height < 1 {
 		return fmt.Errorf("softscene: invalid canvas size %dx%d", width, height)
 	}
-	if width == s.Canvas.Width && height == s.Canvas.Height {
+	oldWidth, oldHeight := s.Canvas.Width, s.Canvas.Height
+	if width == oldWidth && height == oldHeight {
 		return nil
 	}
-	s.Canvas.Resize(width, height)
-	return s.replace()
+	s.cancelMove()
+	s.Canvas.ResizeKeep(width, height)
+	if err := s.placeLabels(); err != nil {
+		return err
+	}
+	for _, hole := range s.holes {
+		s.addDamage(hole.Box)
+	}
+	s.placeHoles()
+	if width > oldWidth {
+		s.addDamage(render.Scissor{Left: oldWidth, Top: 0, Right: width, Bottom: height})
+	}
+	if height > oldHeight {
+		s.addDamage(render.Scissor{Left: 0, Top: oldHeight, Right: width, Bottom: height})
+	}
+	return nil
 }
 
 // SetScale draws everything at another scale.
@@ -566,13 +704,23 @@ func (s *Scene) RefreshText() error {
 	return s.replace()
 }
 
-// replace places every label again and paints all of the canvas.
-func (s *Scene) replace() error {
+// placeLabels places every label again on the current canvas without
+// rasterizing unchanged pictures.
+func (s *Scene) placeLabels() error {
 	for i := range s.labels {
 		if err := s.setLabel(&s.labels[i], s.labels[i].label, nil, nil); err != nil {
 			s.cancelMove()
 			return fmt.Errorf("softscene: label %d: %w", i, err)
 		}
+	}
+	return nil
+}
+
+// replace places every label again and paints all of the canvas.
+func (s *Scene) replace() error {
+	s.cancelMove()
+	if err := s.placeLabels(); err != nil {
+		return err
 	}
 	s.placeHoles()
 	s.DamageAll()

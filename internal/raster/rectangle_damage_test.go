@@ -39,3 +39,31 @@ func TestRectangleDamageSuffixDamagesReorderedShapes(t *testing.T) {
 		t.Fatal("reordered shapes damaged nothing")
 	}
 }
+
+func TestBoundsDamageMatchesFullRepaint(t *testing.T) {
+	for _, scale := range []float32{0, 1.25} {
+		for _, kind := range []scene.Kind{scene.KindRectangle, scene.KindShadow} {
+			old := render.Rectangle{Kind: kind, Bounds: scene.Rect{X: 15, Y: 20, Width: 160, Height: 90}, Radius: 18, Color: red, Shadow: scene.Shadow{Blur: 4, Spread: 1, OffsetY: 2}}
+			for _, width := range []float32{160.25, 173, 25} {
+				next := old
+				next.Bounds.Width = width
+				var damage Region
+				var scratch RectangleDamage
+				scratch.AddChanged(&damage, &old, &next, scale)
+				if damage.Empty() {
+					t.Fatalf("missing damage for scale %g, kind %v, width %g", scale, kind, width)
+				}
+				got, want := NewCanvas(260, 160), NewCanvas(260, 160)
+				var r Rasterizer
+				r.Draw(got, Params{Scale: scale}, []render.Rectangle{old}, nil)
+				r.Draw(got, Params{Scale: scale, Damage: damage.Rects()}, []render.Rectangle{next}, nil)
+				r.Draw(want, Params{Scale: scale}, []render.Rectangle{next}, nil)
+				for i, v := range want.Pix {
+					if got.Pix[i] != v {
+						t.Fatalf("scale %g kind %v width %g: mismatch at (%d,%d), damage %v", scale, kind, width, i%got.Stride/4, i/got.Stride, damage.Rects())
+					}
+				}
+			}
+		}
+	}
+}

@@ -77,13 +77,14 @@ type Params struct {
 // Rasterizer draws frames. It holds scratch lists so that a steady stream of frames allocates
 // nothing; one Rasterizer must not be used from two goroutines at once.
 type Rasterizer struct {
+	blocks  []render.Scissor
 	batches []render.Batch
 	order   []int // label indexes, by layer
 	holes   []Hole
 }
 
 // Draw paints the damaged part of c: clear, then for each layer in ascending order the layer's
-// rectangle instances in paint order and after them its labels in list order. This is the order
+// shapes and labels interleaved in paint order. This is the order
 // the GPU backends use, so a popover layer covers the page layer whatever the list order. The
 // scene is sorted once and then drawn into each damaged rectangle in turn.
 func (r *Rasterizer) Draw(c *Canvas, p Params, rects []render.Rectangle, labels []Label) {
@@ -93,6 +94,18 @@ func (r *Rasterizer) Draw(c *Canvas, p Params, rects []render.Rectangle, labels 
 	scale := p.Scale
 	if !(scale > 0) {
 		scale = 1
+	}
+	r.blocks = r.blocks[:0]
+	// Fragmented damage revisits the scene once per piece. Consecutive shapes
+	// usually belong to the same control, so bound small runs once per frame.
+	if len(p.Damage) >= 4 && len(rects) >= blockSize {
+		for first := 0; first < len(rects); first += blockSize {
+			bounds := Box(&rects[first], scale)
+			for k := first + 1; k < min(first+blockSize, len(rects)); k++ {
+				bounds = unionBox(bounds, Box(&rects[k], scale))
+			}
+			r.blocks = append(r.blocks, bounds)
+		}
 	}
 	r.batches = render.GroupBatches(r.batches, rects)
 	r.order = r.order[:0]
@@ -110,6 +123,8 @@ func (r *Rasterizer) Draw(c *Canvas, p Params, rects []render.Rectangle, labels 
 		r.drawArea(c, intersect(c.Bounds(), area), p.Clear, scale, rects, labels)
 	}
 }
+
+const blockSize = 32
 
 // drawArea clears one damaged rectangle and draws the sorted scene into it.
 func (r *Rasterizer) drawArea(c *Canvas, damage render.Scissor, clear scene.Color, scale float32, rects []render.Rectangle, labels []Label) {
@@ -130,66 +145,55 @@ func (r *Rasterizer) drawArea(c *Canvas, damage render.Scissor, clear scene.Colo
 		if hi < len(holes) && holes[hi].Layer < layer {
 			layer = holes[hi].Layer
 		}
-		// Interleave the layer's shape batches and labels by paint order. A
-		// label can fall between two instances of one batch, which then draws
-		// in two parts.
-		batchEnd := bi
-		for batchEnd < len(r.batches) && r.batches[batchEnd].Layer == layer {
-			batchEnd++
-		}
-		labelEnd := li
-		for labelEnd < len(r.order) && labels[r.order[labelEnd]].Layer == layer {
-			labelEnd++
-		}
-		cursor := 0
-		if bi < batchEnd {
-			cursor = r.batches[bi].First
-		}
-		for bi < batchEnd || li < labelEnd {
-			if li < labelEnd && (bi >= batchEnd || int(labels[r.order[li]].ShapesBefore) <= cursor) {
-				drawLabel(c, damage, &labels[r.order[li]])
-				li++
-				continue
-			}
+		// A label can split a batch, but only the shapes share its clip.
+		for ; bi < len(r.batches) && r.batches[bi].Layer == layer; bi++ {
 			batch := r.batches[bi]
 			area := damage
 			if batch.Clipped {
-				clip, visible := render.ScissorOf(batch.Clip, scale, c.Width, c.Height)
-				if !visible {
-					bi++
-					if bi < batchEnd {
-						cursor = r.batches[bi].First
-					}
+				clip, _ := render.ScissorOf(batch.Clip, scale, c.Width, c.Height)
+				area = intersect(area, clip)
+				if empty(area) {
 					continue
 				}
-				area = intersect(area, clip)
 			}
-			if empty(area) {
-				bi++
-				if bi < batchEnd {
-					cursor = r.batches[bi].First
+			cursor, end := batch.First, batch.First+batch.Count
+			for li < len(r.order) {
+				label := &labels[r.order[li]]
+				if label.Layer != layer || int(label.ShapesBefore) >= end {
+					break
 				}
-				continue
+				stop := max(cursor, int(label.ShapesBefore))
+				r.drawShapes(c, area, rects, cursor, stop, scale)
+				cursor = stop
+				drawLabel(c, damage, label)
+				li++
 			}
-			end := batch.First + batch.Count
-			first := cursor
-			for cursor < end && (li >= labelEnd || cursor < int(labels[r.order[li]].ShapesBefore)) {
-				cursor++
-			}
-			for k := first; k < cursor; k++ {
-				drawInstance(c, area, &rects[k], scale)
-			}
-			if cursor == end {
-				bi++
-				if bi < batchEnd {
-					cursor = r.batches[bi].First
-				}
-			}
+			r.drawShapes(c, area, rects, cursor, end, scale)
+		}
+		for ; li < len(r.order) && labels[r.order[li]].Layer == layer; li++ {
+			drawLabel(c, damage, &labels[r.order[li]])
 		}
 		for ; hi < len(holes) && holes[hi].Layer == layer; hi++ {
 			if box := intersect(damage, holes[hi].Box); !empty(box) {
 				c.clearRegion(box, scene.Color{})
 			}
+		}
+	}
+}
+
+func (r *Rasterizer) drawShapes(c *Canvas, area render.Scissor, rects []render.Rectangle, first, end int, scale float32) {
+	for first < end {
+		until := end
+		if len(r.blocks) > 0 {
+			block := first / blockSize
+			until = min(end, (block+1)*blockSize)
+			if empty(intersect(area, r.blocks[block])) {
+				first = until
+				continue
+			}
+		}
+		for ; first < until; first++ {
+			drawInstance(c, area, &rects[first], scale)
 		}
 	}
 }
