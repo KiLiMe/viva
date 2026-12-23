@@ -593,6 +593,55 @@ func TestCPUWindowRepaintsAllAfterReleasingWhileUnmapped(t *testing.T) {
 	}
 }
 
+func TestCPUWindowPushSkipsRowPaddingAcrossStrips(t *testing.T) {
+	canvas := patternedCanvas(1010, 300)
+	canvas.ResizeKeep(1000, 300)
+	var calls []putCall
+	renderer := testCPUWindow(canvas, &calls, true)
+	if err := renderer.push(canvas, canvas.Bounds()); err != nil {
+		t.Fatal(err)
+	}
+	y := 0
+	for _, call := range calls {
+		if call.x != 0 || int(call.y) != y || int(call.width) != canvas.Width || len(call.data) > cpuImageStrip {
+			t.Fatalf("unexpected strip %dx%d at %d,%d", call.width, call.height, call.x, call.y)
+		}
+		for row := range int(call.height) {
+			start := y * canvas.Stride
+			n := canvas.Width * 4
+			if !bytes.Equal(call.data[row*n:(row+1)*n], canvas.Pix[start:start+n]) {
+				t.Fatalf("wrong pixels in row %d", y)
+			}
+			y++
+		}
+	}
+	if y != canvas.Height || cap(renderer.scratch) > cpuImageStrip {
+		t.Fatalf("sent %d rows, scratch capacity %d", y, cap(renderer.scratch))
+	}
+}
+
+func TestCPUWindowChecksWireUntilSuccess(t *testing.T) {
+	c := patternedCanvas(8, 6)
+	r := testCPUWindow(c, nil, false)
+	checks := 0
+	r.win.api.free = func(unsafe.Pointer) {}
+	r.win.api.requestCheck = func(uintptr, xcbVoidCookie) *xcbGenericError {
+		checks++
+		if checks == 1 {
+			return &xcbGenericError{ErrorCode: 1}
+		}
+		return nil
+	}
+	for i := range 3 {
+		if err := r.push(c, c.Bounds()); (err != nil) != (i == 0) {
+			t.Fatalf("push %d: %v", i, err)
+		}
+	}
+	if checks != 2 {
+		t.Fatalf("got %d checks, want 2", checks)
+	}
+}
+
 func TestCPUFrameTransientResize(t *testing.T) {
 	r, _ := framedCPUWindow(t)
 	for _, size := range [][2]uint32{{64, 49}, {49, 64}, {64, 48}, {1, 1}, {23, 80}, {32, 32}, {100, 80}} {

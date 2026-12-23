@@ -14,9 +14,10 @@ import (
 	"github.com/vivaui/viva/internal/scene"
 )
 
-// cpuImageStrip bounds one PutImage request at the same size the cursor picture
-// uses, under any server's request limit.
-const cpuImageStrip = 32 * 1024
+// cpuImageStrip bounds one PutImage request. Larger strips mean fewer requests
+// when a resize damages a tall or wide band, while staying under the X11
+// request limit.
+const cpuImageStrip = 192 * 1024
 
 // cpuWindowRenderer draws a window with the CPU rasterizer when the machine has
 // no usable hardware Vulkan device (ADR 0075). The retained scene tracks the
@@ -240,10 +241,8 @@ func (renderer *cpuWindowRenderer) cacheCorners() {
 			renderer.cornerShadow[index] = make([]byte, need)
 		}
 		shadow := renderer.cornerShadow[index][:need]
-		for row := 0; row < height; row++ {
-			from := (int(box.Y)+row)*renderer.out.Stride + int(box.X)*4
-			copy(shadow[row*width*4:(row+1)*width*4], renderer.out.Pix[from:from+width*4])
-		}
+		start := int(box.Y)*renderer.out.Stride + int(box.X)*4
+		copyPackedRows(shadow, renderer.out.Pix[start:], renderer.out.Stride, width*4, height)
 		renderer.cornerShadow[index] = shadow
 	}
 }
@@ -276,6 +275,29 @@ func (renderer *cpuWindowRenderer) maskCorner(index int, area render.Scissor) {
 	}
 }
 
+// X11 images and cached shadows omit the padding retained across canvas resizes.
+func copyPackedRows(dst, src []byte, stride, rowBytes, rows int) {
+	if stride == rowBytes {
+		copy(dst, src[:rows*rowBytes])
+		return
+	}
+	for row := range rows {
+		from := row * stride
+		copy(dst[row*rowBytes:(row+1)*rowBytes], src[from:from+rowBytes])
+	}
+}
+
+func (renderer *cpuWindowRenderer) packingBuffer(need int) []byte {
+	// The checked SHM request finished reading the mapping before returning.
+	if renderer.shm != nil && len(renderer.shm.pixels) >= need {
+		return renderer.shm.pixels
+	}
+	if len(renderer.scratch) < need {
+		renderer.scratch = make([]byte, need)
+	}
+	return renderer.scratch
+}
+
 // push copies a damaged rectangle to the window. Prefer a shared image for
 // large local transfers. Ordinary PutImage sends bounded strips and needs a
 // packing buffer only for rectangles narrower than the canvas.
@@ -289,29 +311,11 @@ func (renderer *cpuWindowRenderer) push(canvas *raster.Canvas, damage render.Sci
 	if left > math.MaxInt16 || top+rows-1 > math.MaxInt16 {
 		return fmt.Errorf("linux: window image at %d,%d is beyond the X11 coordinate range", left, top)
 	}
-	need := width * rows * 4
-	pixels := renderer.sharedImage(need)
-	shared := pixels != nil
-	if !shared && left == 0 && width == canvas.Width {
-		pixels = canvas.Pix[top*canvas.Stride : (top+rows)*canvas.Stride]
-	} else {
-		if !shared {
-			if cap(renderer.scratch) < need {
-				renderer.scratch = make([]byte, need)
-			}
-			pixels = renderer.scratch[:need]
-		}
+	rowBytes := width * 4
+	stripRows := max(cpuImageStrip/rowBytes, 1)
+	if pixels := renderer.sharedImage(rowBytes * rows); pixels != nil {
 		renderer.lastPacked, renderer.trimDue = time.Now(), true
-		if width == canvas.Width {
-			copy(pixels, canvas.Pix[top*canvas.Stride:])
-		} else {
-			for row := range rows {
-				from := (top+row)*canvas.Stride + left*4
-				copy(pixels[row*width*4:], canvas.Pix[from:from+width*4])
-			}
-		}
-	}
-	if shared {
+		copyPackedRows(pixels, canvas.Pix[top*canvas.Stride+left*4:], canvas.Stride, rowBytes, rows)
 		win := renderer.win
 		cookie := renderer.shm.put(win.connection, win.id, renderer.gc, uint16(width), uint16(rows), 0, 0, uint16(width), uint16(rows), int16(left), int16(top), renderer.depth, xcbImageFormatZPixmap, 0, renderer.shm.id, 0)
 		if err := win.checkRequest("put shared image", cookie); err == nil {
@@ -319,20 +323,46 @@ func (renderer *cpuWindowRenderer) push(canvas *raster.Canvas, damage render.Sci
 		}
 		// Keep the mapping alive through the ordinary retry below.
 		defer renderer.disableSHM()
-	}
-	stripRows := max(cpuImageStrip/(width*4), 1)
-	for row := 0; row < rows; row += stripRows {
-		count := min(stripRows, rows-row)
-		strip := pixels[row*width*4 : (row+count)*width*4]
-		cookie := renderer.win.api.putImage(renderer.win.connection, xcbImageFormatZPixmap, renderer.win.id,
-			renderer.gc, uint16(width), uint16(count), int16(left), int16(top+row), 0, renderer.depth,
-			uint32(len(strip)), &strip[0])
-		if !renderer.checked {
-			if err := renderer.win.checkRequest("put window image", cookie); err != nil {
+		for row := 0; row < rows; row += stripRows {
+			count := min(stripRows, rows-row)
+			strip := pixels[row*rowBytes : (row+count)*rowBytes]
+			if err := renderer.putImage(strip, left, top+row, width, count); err != nil {
 				return err
 			}
-			renderer.checked = true
 		}
+		return nil
+	}
+	var buffer []byte
+	if canvas.Stride != rowBytes {
+		buffer = renderer.packingBuffer(min(stripRows, rows) * rowBytes)
+		renderer.lastPacked, renderer.trimDue = time.Now(), true
+	}
+	for row := 0; row < rows; row += stripRows {
+		count := min(stripRows, rows-row)
+		start := (top+row)*canvas.Stride + left*4
+		var strip []byte
+		if buffer == nil {
+			strip = canvas.Pix[start : start+count*rowBytes]
+		} else {
+			strip = buffer[:count*rowBytes]
+			copyPackedRows(strip, canvas.Pix[start:], canvas.Stride, rowBytes, count)
+		}
+		if err := renderer.putImage(strip, left, top+row, width, count); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (renderer *cpuWindowRenderer) putImage(strip []byte, x, y, width, rows int) error {
+	cookie := renderer.win.api.putImage(renderer.win.connection, xcbImageFormatZPixmap, renderer.win.id,
+		renderer.gc, uint16(width), uint16(rows), int16(x), int16(y), 0, renderer.depth,
+		uint32(len(strip)), &strip[0])
+	if !renderer.checked {
+		if err := renderer.win.checkRequest("put window image", cookie); err != nil {
+			return err
+		}
+		renderer.checked = true
 	}
 	return nil
 }
