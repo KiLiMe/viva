@@ -65,9 +65,6 @@ type gtkWindow struct {
 	regionsDirty bool
 	// dragging and dropping follow a drag of files over the window.
 	dragging, dropping bool
-	// originPending says the window was asked to open at a place and has not
-	// been checked there yet.
-	originPending bool
 	// cursors are the GDK cursors made so far, by shape; cursorShape is the one in use plus one.
 	cursors     [len(cursorNames) + 1]uintptr // the last is the hidden one
 	cursorShape uint8
@@ -608,11 +605,6 @@ func (w *gtkWindow) mapChanged(on bool) {
 		*w.pointer.clicks = input.ClickCounter{}
 		w.pointer.pending, w.pointer.pendingDelivery = false, false
 	}
-	if on && w.originPending {
-		// The window manager decorates the window after it is mapped; its frame is known a moment
-		// later.
-		time.AfterFunc(250*time.Millisecond, func() { w.app.enqueue(w.correctOrigin) })
-	}
 	if w.wl != nil {
 		// Whether the compositor has a surface for the window decides whether there is anything to
 		// attach to.
@@ -740,6 +732,9 @@ func (w *gtkWindow) resize() {
 	}
 	if len(w.viewRects) > 0 {
 		w.layoutViews()
+	}
+	if w.wl != nil {
+		w.wl.resized(w)
 	}
 	if w.config.OnResize != nil {
 		frame, err := w.config.OnResize(platform.Size{Width: w.width, Height: w.height, Scale: w.scale})

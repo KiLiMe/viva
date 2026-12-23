@@ -4,7 +4,6 @@ package linux
 
 import (
 	"unicode/utf8"
-	"unsafe"
 
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/internal/platform"
@@ -55,9 +54,7 @@ type gtkIME struct {
 func newGTKIME(w *gtkWindow) *gtkIME {
 	ime := &gtkIME{w: w, g: w.g, target: w.text.input.Target,
 		owner: w.text.state.CompositionIdentity, tentative: w.text.state.TentativeComposition}
-	if !w.text.input.DisableIME {
-		ime.open()
-	}
+	ime.open()
 	return ime
 }
 
@@ -152,9 +149,7 @@ func (ime *gtkIME) setFocused(focused bool) {
 }
 
 // filtering reports whether keys should go to the context: a field has the keyboard.
-func (ime *gtkIME) filtering() bool {
-	return ime.ctx != 0 && ime.active && !ime.w.text.input.DisableIME
-}
+func (ime *gtkIME) filtering() bool { return ime.ctx != 0 && ime.active }
 
 func (ime *gtkIME) composing() bool {
 	return ime.engineComposing || ime.w.text.state.Composing || ime.session
@@ -202,19 +197,10 @@ func (ime *gtkIME) filterShortcut(event uintptr, key platform.KeyEvent, directTe
 // sync brings the context's idea of focus and caret in line with the field. It runs after every
 // frame, which is when the field changes, and does nothing when nothing has.
 func (ime *gtkIME) sync() {
-	if ime.w.closed {
+	if ime.ctx == 0 || ime.w.closed {
 		return
 	}
 	text := ime.w.text
-	if text.input.DisableIME {
-		ime.close()
-		return
-	}
-	if ime.ctx == 0 {
-		ime.target = text.input.Target
-		ime.owner, ime.tentative = text.state.CompositionIdentity, text.state.TentativeComposition
-		ime.open()
-	}
 	if !ime.sameOwner(&text.input) {
 		ime.close()
 		if ime.w.closed {
@@ -316,9 +302,10 @@ func (ime *gtkIME) updateSurrounding() {
 	text := ime.w.text
 	var sources surroundingState
 	if !text.input.Secure && !text.input.Terminal {
-		sources = text.state
+		state := text.state
+		sources = surroundingState{Value: state.Value, Selection: state.Selection, Composition: state.Composition, Composing: state.Composing}
 	}
-	if ime.hasSources && sameSurrounding(&sources, &ime.sources) {
+	if ime.hasSources && sources == ime.sources {
 		return
 	}
 	ime.sources, ime.hasSources = sources, true
@@ -332,7 +319,9 @@ func (ime *gtkIME) retrieveSurrounding() uintptr {
 		return 0
 	}
 	window := ime.window
-	bytesBefore := text.ByteOffsetOf(window.Text, window.Cursor)
+	runes := []rune(window.Text)
+	cursor := min(max(window.Cursor, 0), len(runes))
+	bytesBefore := len(string(runes[:cursor]))
 	data := cString(window.Text)
 	ime.sent = true
 	ime.callContext(ime.ctx, func(context uintptr) {
@@ -355,7 +344,7 @@ func (ime *gtkIME) deleteSurrounding(offset, count int) uintptr {
 }
 
 func (ime *gtkIME) commit(value string) {
-	if ime.discarding || !ime.current(ime.ctx) {
+	if ime.discarding {
 		return
 	}
 	context, revision := ime.ctx, ime.w.text.stateRevision
@@ -429,7 +418,7 @@ func (ime *gtkIME) preeditEnded() {
 
 func (ime *gtkIME) current(context uintptr) bool {
 	return context != 0 && ime.ctx == context && ime.w.ime == ime && !ime.w.closed &&
-		!ime.w.app.stopping && ime.w.text.enabled && !ime.w.text.input.DisableIME && ime.sameOwner(&ime.w.text.input)
+		!ime.w.app.stopping && ime.w.text.enabled && ime.sameOwner(&ime.w.text.input)
 }
 
 func (ime *gtkIME) clearEnd() {
@@ -465,7 +454,7 @@ func (ime *gtkIME) finishPreedit(context uintptr) {
 // preeditChanged shows the text being composed as marked text, or removes it.
 func (ime *gtkIME) preeditChanged() {
 	context := ime.ctx
-	if !ime.current(context) {
+	if context == 0 || ime.w.closed {
 		return
 	}
 	ime.g.objectRef(context)
@@ -512,42 +501,32 @@ func (ime *gtkIME) preeditChanged() {
 	ime.apply(event)
 }
 
-// Pango attribute types the input method marks the clause it is converting with.
-const (
-	pangoAttrBackground = 10
-	pangoAttrUnderline  = 11
-)
+type pangoAttribute struct {
+	class      uintptr
+	start, end uint32
+}
 
-// clause is the part of the preedit the input method shows as selected: the clause being
-// converted, which it marks with a background attribute (or, in some modules, a stronger
-// underline). The underline an input method puts under the whole preedit is what marked text is
-// already drawn with.
+// The IM marks the converting clause with a background. Iterators predate
+// Pango 1.44 and borrow the attributes instead of copying the whole list.
 func (ime *gtkIME) clause(attrs uintptr, value string) (text.Range, bool) {
-	list := ime.g.attrListGetAttributes(attrs)
-	defer ime.g.slistFree(list)
-	offsets := make([]int, 0, len(value)+1)
-	for index := range value {
-		offsets = append(offsets, index)
-	}
-	offsets = append(offsets, len(value))
-	runeOf := func(byteIndex uint32) int {
-		for rune, offset := range offsets {
-			if uint32(offset) >= byteIndex {
-				return rune
+	const pangoAttrBackground = 10
+	g := ime.g
+	it := g.attrListIterator(attrs)
+	defer g.attrIteratorDestroy(it)
+	for {
+		if ptr := g.attrIteratorGet(it, pangoAttrBackground); ptr != 0 {
+			attr := (*pangoAttribute)(unsafePointer(ptr))
+			if attr.end > attr.start {
+				// Pango counts UTF-8 bytes and can use UINT_MAX for end of text.
+				limit := uint64(len(value))
+				start, end := min(uint64(attr.start), limit), min(uint64(attr.end), limit)
+				return text.Range{Start: utf8.RuneCountInString(value[:start]), End: utf8.RuneCountInString(value[:end])}, true
 			}
 		}
-		return len(offsets) - 1
-	}
-	for node := list; node != 0; node = *(*uintptr)(unsafe.Add(unsafePointer(node), 8)) {
-		attribute := *(*uintptr)(unsafePointer(node))
-		kind := *(*uint32)(unsafePointer(*(*uintptr)(unsafePointer(attribute))))
-		start := *(*uint32)(unsafe.Add(unsafePointer(attribute), 8))
-		end := *(*uint32)(unsafe.Add(unsafePointer(attribute), 12))
-		if kind == pangoAttrBackground && end > start {
-			return text.Range{Start: runeOf(start), End: runeOf(end)}, true
+		if g.attrIteratorNext(it) == 0 {
+			return text.Range{}, false
 		}
 	}
-	return text.Range{}, false
 }
 
 // apply runs one text event through the field and presents the result.
