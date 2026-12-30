@@ -175,6 +175,7 @@ func (state *windowState) framePresented() {
 	if state.config.FramePresented != nil {
 		state.config.FramePresented()
 	}
+	state.notifyShown()
 }
 
 // applyFrame hands a frame to the renderer, making the device again first if it

@@ -172,6 +172,9 @@ type painter struct {
 	// pointerPresent distinguishes a pointer in the window from the initial
 	// state and the coordinates carried by an exit.
 	pointerPresent bool
+	// pointerDevice is the source of the last pointer event, so the initial
+	// pointer query does not replace a finger with the mouse position.
+	pointerDevice gfx.PointerDevice
 	// hoverFromLayout distinguishes an updated highlight from a pointer entry.
 	hoverFromLayout bool
 	// pointerNeedsHit marks a viewport resize, which can move the window edge
@@ -359,6 +362,7 @@ func (painter *painter) pointerEvent(event platform.PointerEvent) (platform.Fram
 	if painter.trace != nil {
 		painter.trace.Event(frametrace.Pointer, pointerKindNames[event.Kind])
 	}
+	painter.pointerDevice = event.Device
 	if event.Device == gfx.PointerTouch && touchRuntime.event != nil {
 		return touchRuntime.event(painter, event)
 	}
@@ -385,6 +389,7 @@ func (painter *painter) pointerInputOf(event platform.PointerEvent, handled *boo
 	if event.Kind != platform.PointerMove {
 		painter.flushCapturedMove()
 	}
+	painter.pointerDevice = event.Device
 	painter.pointerAt = gfx.Point{X: event.X, Y: event.Y}
 	if event.Kind == platform.PointerDown {
 		painter.tap.Cancel()
@@ -552,6 +557,34 @@ func (painter *painter) pointerStep(event platform.PointerEvent) (result gfx.Eve
 func (painter *painter) pointerAtInside() bool {
 	return painter.pointerAt.X >= 0 && painter.pointerAt.Y >= 0 &&
 		painter.pointerAt.X < painter.size.Width && painter.pointerAt.Y < painter.size.Height
+}
+
+// shown resolves the pointer the adapter found over a window once its first
+// frame is on screen. A window can open under a stationary pointer without an
+// input event, and an event that arrived before the first paint may have
+// looked up hits that did not exist yet. Resolving the current position against
+// the painted regions fixes both; a press keeps the pointer until its release.
+func (painter *painter) shown(x, y float32, inside bool) (platform.Frame, error) {
+	if painter.painting || painter.pointerDevice == gfx.PointerTouch || !painter.pointer.PressTarget().IsZero() {
+		return platform.Frame{}, nil
+	}
+	beforeHovered := painter.pointer.Hovered()
+	beforeFromLayout := painter.hoverFromLayout && !beforeHovered.IsZero()
+	if inside {
+		painter.pointerAt = gfx.Point{X: x, Y: y}
+		painter.pointerPresent = true
+		painter.pointerOutside = false
+	} else {
+		painter.pointerPresent = false
+	}
+	inside = painter.pointerPresent && !painter.pointerOutside && painter.pointerAtInside()
+	changed := painter.updateHover(inside, false)
+	painter.trackEdge(inside)
+	painter.hoverFromLayout = false
+	if changed || beforeFromLayout {
+		return painter.repaint(frametrace.Pointer)
+	}
+	return platform.Frame{}, painter.syncCursor()
 }
 
 // updateHover resolves the pointer against the current routing regions. Press

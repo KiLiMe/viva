@@ -89,6 +89,13 @@ type Config struct {
 	TextLabels    []TextLabel
 	Accessibility []AccessibilityNode
 	OnPointer     PointerHandler
+	// OnShown, when set, runs once on the window thread after the window is
+	// mapped and its first frame is presented. The adapter queries the pointer
+	// and passes its logical content position and whether it is over the
+	// content, so a pointer resting on a newly opened window resolves hover and
+	// cursor without waiting for an input event. An adapter that cannot query
+	// the pointer leaves it uncalled.
+	OnShown ShownHandler
 	// PressAt says what a press at a window point in logical pixels does, so a
 	// custom-titlebar window knows whether to move there (see PressKind). Nil
 	// means PressClient everywhere.
@@ -797,6 +804,14 @@ type Frame struct {
 	NativeViews []NativeView
 }
 
+// Empty reports whether the frame carries nothing the renderer or platform
+// needs to receive.
+func (frame Frame) Empty() bool {
+	return frame.Update.Empty() && frame.TextLabels == nil && frame.Accessibility == nil &&
+		frame.AccessibilityPatch == (AccessibilityPatch{}) && frame.TextInput == (TextInputUpdate{}) &&
+		frame.NativeViews == nil
+}
+
 // TextInputUpdate explicitly preserves, replaces, or disables the focused
 // native text editor. Changed=false preserves the current editor; Changed=true
 // with Input=nil disables it.
@@ -808,6 +823,11 @@ type TextInputUpdate struct {
 // PointerHandler handles one pointer event and returns renderer state plus
 // the exact changed range.
 type PointerHandler func(PointerEvent) (Frame, error)
+
+// ShownHandler resolves the pointer against the first painted frame of a
+// window: x and y are logical content pixels and inside reports whether the
+// pointer is over the window's content.
+type ShownHandler func(x, y float32, inside bool) (Frame, error)
 
 // ResizeHandler repaints window content at a new client size. The returned
 // frame is presented with exactly one GPU submission.

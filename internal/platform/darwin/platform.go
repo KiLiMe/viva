@@ -37,6 +37,7 @@ type KeyEvent = platform.KeyEvent
 type AccessibilityNode = platform.AccessibilityNode
 type Frame = platform.Frame
 type PointerHandler = platform.PointerHandler
+type ShownHandler = platform.ShownHandler
 type ResizeHandler = platform.ResizeHandler
 type KeyHandler = platform.KeyHandler
 type ShortcutHandler = platform.ShortcutHandler
@@ -181,6 +182,8 @@ type runState struct {
 	waker          *platform.Waker
 	closed         bool
 	pointerHandler PointerHandler
+	shownHandler   ShownHandler
+	shown          bool
 	// takeTextMenu is the runtime's text menu for the press just delivered.
 	takeTextMenu        func() (platform.TextMenuRequest, bool)
 	pressAt             func(x, y float32) platform.PressKind
@@ -464,6 +467,7 @@ func (application *nativeApplication) OpenWindow(config Config) (platform.Window
 		config.ClearColor = state.transparency.Clear()
 	}
 	state.pointerHandler = config.OnPointer
+	state.shownHandler = config.OnShown
 	state.takeTextMenu = config.TakeTextMenu
 	state.resizeHandler = config.OnResize
 	state.keyHandler = config.OnKey
@@ -616,8 +620,33 @@ func (application *nativeApplication) OpenWindow(config Config) (platform.Window
 		// window really has now, with the CPU renderer ready if this window uses
 		// one, so the repaint lands on the display's pixel grid.
 		C.viva_view_report_size(view)
+		if err := state.notifyShown(view); err != nil {
+			C.viva_application_close_window(token)
+			state.closed = true
+			return nil, err
+		}
 	}
 	return state.window, nil
+}
+
+// notifyShown reports the pointer to the runtime once the first frame is on
+// screen. AppKit sends no mouse move to a window that opens under a resting
+// pointer.
+func (state *runState) notifyShown(view unsafe.Pointer) error {
+	if state.shown || state.shownHandler == nil {
+		return nil
+	}
+	var x, y C.double
+	status := C.viva_view_pointer_position(view, &x, &y)
+	if status < 0 {
+		return nil
+	}
+	state.shown = true
+	frame, err := state.shownHandler(float32(x), float32(y), status == 1)
+	if err != nil || frame.Empty() {
+		return err
+	}
+	return presentFrame(state, view, frame, false)
 }
 
 func nativeStatusError(status C.int) error {

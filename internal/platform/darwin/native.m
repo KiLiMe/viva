@@ -6613,6 +6613,37 @@ void viva_view_report_size(void *view) {
     }
 }
 
+int viva_view_pointer_position(void *view, double *x, double *y) {
+    if (view == NULL) {
+        return -1;
+    }
+    @autoreleasepool {
+        NSView *root = (NSView *)view;
+        NSWindow *window = root.window;
+        if (window == nil || !window.isVisible) {
+            return -1;
+        }
+        if (viva_window_at_pointer() != window) {
+            return 0;
+        }
+        NSPoint screen = NSEvent.mouseLocation;
+        NSPoint point = [root convertPoint:[window convertPointFromScreen:screen] fromView:nil];
+        if (!NSPointInRect(point, root.bounds)) {
+            return 0;
+        }
+        if (viva_view_has_native_cursor(root, point)) {
+            return 0;
+        }
+        if (x != NULL) {
+            *x = point.x;
+        }
+        if (y != NULL) {
+            *y = root.bounds.size.height - point.y;
+        }
+        return 1;
+    }
+}
+
 static void viva_collect_closed_windows(void) {
     for (NSInteger index = (NSInteger)viva_application_windows.count - 1; index >= 0; index--) {
         VivaAppDelegate *delegate = [viva_application_windows objectAtIndex:(NSUInteger)index];

@@ -220,6 +220,8 @@ type linuxWindowState struct {
 	// it must not suppress later server requests to restore lost pixels.
 	hidden  bool
 	exposed bool
+	// shown says the pointer was reported to the runtime after the window mapped.
+	shown bool
 	// visible is the last visibility reported to OnVisibility; a window starts as visible.
 	visible bool
 	// touch is the window's touch events through the X Input extension; nil where the
@@ -1511,7 +1513,10 @@ func (state *linuxWindowState) handleEvent(event unsafe.Pointer) (bool, error) {
 	case xcbExpose:
 		if expose := (*xcbExposeEvent)(event); !state.hidden && expose.Window == win.id && expose.Count == 0 {
 			state.exposed = true
-			return false, renderer.presentFull()
+			if err := renderer.presentFull(); err != nil {
+				return false, err
+			}
+			return false, state.notifyShown()
 		}
 	case xcbSelectionRequest:
 		return false, win.handleSelectionRequest((*xcbSelectionRequestEvent)(event))

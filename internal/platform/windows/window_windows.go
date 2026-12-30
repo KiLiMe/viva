@@ -101,6 +101,7 @@ type windowState struct {
 	renderer                                     renderer
 	window                                       uintptr
 	ready, tracking, sizing, sizingMove          bool
+	shown                                        bool
 	timerPeriodSet                               bool
 	redrawRequested, paintPending, resizePending bool
 	resizeTimerInterval                          uintptr

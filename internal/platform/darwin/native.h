@@ -589,6 +589,10 @@ int viva_view_cpu_geometry(void *view, double *width, double *height, double *sc
 /* Reports the view's content size and display scale to the application, as a
  * resize does, so it can repaint the frame it laid out before the window existed. */
 void viva_view_report_size(void *view);
+/* Reports the pointer in the view's logical top-left coordinates when it is
+ * over Viva's content: 1 inside, 0 over another window or native content, -1
+ * while the view is not on screen. */
+int viva_view_pointer_position(void *view, double *x, double *y);
 /* viva_text_input_bitmap_c is the native editor's picture from plain C values:
  * the offscreen CPU renderer has no view to ask. The caller frees pixels. */
 int viva_text_input_bitmap_c(

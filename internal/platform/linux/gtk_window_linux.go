@@ -45,7 +45,9 @@ type gtkWindow struct {
 	allocated0    bool
 	profileStart  time.Time
 	firstFrame    bool
-	cairoSurface  uintptr
+	// shown says the pointer was reported to the runtime after the first frame.
+	shown        bool
+	cairoSurface uintptr
 
 	frame      atomic.Pointer[gfx.Rect]
 	decoration gtkDecorationState
@@ -343,6 +345,9 @@ func (w *gtkWindow) firstPaint() {
 	}
 	if os.Getenv("VIVA_TEST_AUTOCLOSE") != "" {
 		w.Close()
+	}
+	if w.config.OnShown != nil {
+		w.app.enqueue(w.notifyShown)
 	}
 }
 
