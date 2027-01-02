@@ -282,3 +282,71 @@ func TestAHoleInALayerWithNothingElseStillErases(t *testing.T) {
 		t.Fatalf("hole pixels %v and %v", at(c, 1, 1), at(c, 3, 3))
 	}
 }
+
+func TestCanvasResizeReservesBoundedGrowth(t *testing.T) {
+	c := NewCanvas(800, 600)
+	c.Resize(801, 600)
+	first := &c.Pix[0]
+	c.Pix[0] = 255
+	c.Resize(802, 601)
+	if &c.Pix[0] != first || c.Pix[0] != 0 || len(c.Pix) != 802*601*4 || c.Stride != 802*4 {
+		t.Fatal("growing window did not reuse and clear its canvas")
+	}
+	c.Resize(64, 64)
+	if cap(c.Pix) != 64*64*4 {
+		t.Fatal("shrinking window retained oversized canvas")
+	}
+}
+
+func TestFragmentedRepaintMatchesIndividualClips(t *testing.T) {
+	const w, h = 420, 300
+	instances := uiScene(w, h)
+	for i := range 80 {
+		x, y := float32(5*i), float32(i*3)
+		instances = append(instances, render.Rectangle{Kind: scene.KindTriangle, Points: [3]scene.Point{{X: x, Y: y}, {X: x + 12, Y: y}, {X: x, Y: y + 18}}, Color: red, EdgeMask: 7})
+	}
+	labels := []Label{{Pix: []byte{0, 255, 0, 255}, Stride: 4, Width: 1, Height: 1, X: 4, Y: 4, ShapesBefore: 33}}
+	boxes := []render.Scissor{{Right: 80, Bottom: 81}, {Left: 310, Top: 40, Right: 400, Bottom: 120}, {Left: 80, Top: 200, Right: 151, Bottom: 274}, {Left: 280, Top: 220, Right: w, Bottom: h}}
+	got, want := NewCanvas(w, h), NewCanvas(w, h)
+	var drawer Rasterizer
+	drawer.Draw(got, Params{Scale: 1.25, Damage: boxes}, instances, labels)
+	for _, box := range boxes {
+		drawer.Draw(want, Params{Scale: 1.25, Damage: []render.Scissor{box}}, instances, labels)
+	}
+	for i, v := range want.Pix {
+		if got.Pix[i] != v {
+			t.Fatalf("different byte at %d", i)
+		}
+	}
+}
+
+func TestLabelsKeepPaintOrderAcrossClippedBlocks(t *testing.T) {
+	c := NewCanvas(4, 1)
+	shapes := make([]render.Rectangle, blockSize+1)
+	for i := range shapes {
+		shapes[i] = rect(0, 0, 4, 1, red)
+		shapes[i].Clipped = true
+		shapes[i].Clip = scene.Rect{Width: 2, Height: 1}
+	}
+	shapes[blockSize].Bounds.Width = 1
+	shapes[blockSize].Color = blue
+	label := Label{Pix: []byte{0, 255, 0, 255}, Stride: 4, Width: 1, Height: 1, ShapesBefore: blockSize}
+	var labels []Label
+	var boxes []render.Scissor
+	for x := range 4 {
+		label.X = x
+		labels = append(labels, label)
+		boxes = append(boxes, render.Scissor{Left: x, Right: x + 1, Bottom: 1})
+	}
+	var r Rasterizer
+	r.Draw(c, Params{Damage: boxes}, shapes, labels)
+	for x := range 4 {
+		want := [4]byte{0, 255, 0, 255}
+		if x == 0 {
+			want = [4]byte{255, 0, 0, 255}
+		}
+		if got := at(c, x, 0); got != want {
+			t.Fatalf("pixel %d = %v, want %v", x, got, want)
+		}
+	}
+}

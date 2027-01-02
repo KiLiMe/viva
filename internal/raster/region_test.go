@@ -83,3 +83,60 @@ func TestRegionLimitFallsBackToTheWholeCanvas(t *testing.T) {
 		t.Fatalf("two corners clipped to the canvas cover %d pixels (%+v), want 200", got, small.Rects())
 	}
 }
+
+func TestRegionKeepsFragmentedDamageDisjoint(t *testing.T) {
+	var region Region
+	for i := range 96 {
+		x, y := (i%12)*30, (i/12)*30
+		region.Add(render.Scissor{Left: x, Top: y, Right: x + 4, Bottom: y + 4})
+	}
+	region.Add(render.Scissor{Left: 1, Top: 1, Right: 335, Bottom: 3})
+	for i, box := range region.Rects() {
+		for _, other := range region.Rects()[:i] {
+			if !empty(intersect(box, other)) {
+				t.Fatalf("overlapping damage %v and %v", box, other)
+			}
+		}
+	}
+	for i := range 96 {
+		if covers(&region, (i%12)*30, (i/12)*30) != 1 {
+			t.Fatalf("lost tile %d", i)
+		}
+	}
+}
+
+func TestRegionLimitsDensePopupButKeepsResizeBands(t *testing.T) {
+	var region Region
+	for i := range 5 {
+		region.Add(render.Scissor{Left: 20, Right: 240, Top: i * 25, Bottom: i*25 + 24})
+	}
+	bounds := render.Scissor{Right: 1920, Bottom: 1080}
+	region.Limit(bounds)
+	if len(region.Rects()) != 1 || region.Area() != 220*124 {
+		t.Fatalf("dense popup: %v", region.Rects())
+	}
+	region.Reset()
+	region.AddDifference(bounds, render.Scissor{Right: 1918, Bottom: 1078})
+	region.Limit(bounds)
+	if region.Area() != 1920*1080-1918*1078 {
+		t.Fatalf("resize repainted unchanged interior: %v", region.Rects())
+	}
+}
+
+func TestRegionCrossingStripsKeepExactArea(t *testing.T) {
+	horizontal := render.Scissor{Top: 50, Right: 110, Bottom: 60}
+	vertical := render.Scissor{Left: 50, Right: 60, Bottom: 110}
+	var region Region
+	for _, pair := range [][2]render.Scissor{{horizontal, vertical}, {vertical, horizontal}} {
+		region.Set(pair[0])
+		region.Add(pair[1])
+		if region.Area() != 2100 || covers(&region, 55, 55) != 1 {
+			t.Fatalf("crossing strips: %v", region.Rects())
+		}
+		region.Reset()
+		region.AddDifference(pair[0], pair[1])
+		if region.Area() != 2000 || covers(&region, 55, 55) != 0 {
+			t.Fatalf("strip difference: %v", region.Rects())
+		}
+	}
+}
