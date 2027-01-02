@@ -1029,6 +1029,7 @@ func gridRuns(dst []gfx.TextRun, line string, spec *gridRunSpec) (runs []gfx.Tex
 	from = -1
 	included, ascii := true, false
 	var last gfx.Color
+	var lastWeight float32
 	var lastItalic bool
 	for at := 0; at < len(line); {
 		r, size := decodeAt(line, at)
@@ -1059,6 +1060,7 @@ func gridRuns(dst []gfx.TextRun, line string, spec *gridRunSpec) (runs []gfx.Tex
 				next++
 			}
 			color := spec.foreground
+			weight := gfx.WeightRegular
 			italic := false
 			if represented && spec.representationColor.Alpha != 0 {
 				color = spec.representationColor
@@ -1068,6 +1070,7 @@ func gridRuns(dst []gfx.TextRun, line string, spec *gridRunSpec) (runs []gfx.Tex
 			}
 			if next < len(spec.highlight) && spec.highlight[next].Start <= relative {
 				color = spec.highlight[next].Color
+				weight = spec.highlight[next].Weight
 				italic = spec.highlight[next].Italic
 				if spec.disabled {
 					color.Alpha *= 0.5
@@ -1099,13 +1102,13 @@ func gridRuns(dst []gfx.TextRun, line string, spec *gridRunSpec) (runs []gfx.Tex
 			case width == 0 && len(dst) > 0:
 				dst[len(dst)-1].Bytes += int32(bytes)
 				ascii = false
-			case plain && ascii && color == last && italic == lastItalic:
+			case plain && ascii && color == last && weight == lastWeight && italic == lastItalic:
 				tail := &dst[len(dst)-1]
 				tail.Bytes += int32(bytes)
 				tail.Cells += int32(width)
 			default:
-				dst = append(dst, gfx.TextRun{Column: int32(column - startColumn), Bytes: int32(bytes), Cells: int32(width), Color: color, Italic: italic})
-				ascii, last, lastItalic = plain, color, italic
+				dst = append(dst, gfx.TextRun{Column: int32(column - startColumn), Bytes: int32(bytes), Cells: int32(width), Color: color, Weight: weight, Italic: italic})
+				ascii, last, lastWeight, lastItalic = plain, color, weight, italic
 			}
 			to = offset + bytes
 			endColumn = column + width
@@ -1130,7 +1133,8 @@ func cleanHighlight(line string, runs []CodeEditorRun) []CodeEditorRun {
 		if last <= first || first < previous || run.Color.Alpha == 0 {
 			continue
 		}
-		kept = append(kept, CodeEditorRun{Start: first, End: last, Color: run.Color, Italic: run.Italic})
+		run.Start, run.End = first, last
+		kept = append(kept, run)
 		previous = last
 	}
 	return kept

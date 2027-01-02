@@ -8,13 +8,14 @@ import (
 	"github.com/vivaui/viva/text"
 )
 
-// CodeEditorRun colors and slants one byte range of a line without changing its
-// text geometry: Italic draws the range in the italic face of the line's
-// fixed-pitch font, as a comment is drawn in an editor. Runs are ordered and
-// non-overlapping; invalid and overlapping spans are ignored.
+// CodeEditorRun styles one byte range of a line without changing its text
+// geometry. Weight selects the text weight and Italic selects the italic face
+// of the line's fixed-pitch font. Runs are ordered and non-overlapping; invalid
+// and overlapping spans are ignored.
 type CodeEditorRun struct {
 	Start, End int
 	Color      gfx.Color
+	Weight     float32
 	Italic     bool
 }
 

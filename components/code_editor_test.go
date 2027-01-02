@@ -657,6 +657,29 @@ func TestCodeEditorItalicHighlightSteadyPaintAllocatesNothing(t *testing.T) {
 	}
 }
 
+func TestCodeEditorHighlightWeightReachesTextRunsAndPreventsMerging(t *testing.T) {
+	fixture := newCodeFixture("abcd")
+	medium, bold := gfx.WeightMedium, gfx.WeightBold
+	fixture.snapshot.Highlight = func(_ string, line string, runs []CodeEditorRun) []CodeEditorRun {
+		return append(runs,
+			CodeEditorRun{Start: 0, End: 2, Color: fixture.theme.Foreground, Weight: medium},
+			CodeEditorRun{Start: 2, End: len(line), Color: fixture.theme.Foreground, Weight: bold},
+		)
+	}
+	fixture.paint()
+	for _, drawn := range fixture.canvas.Texts() {
+		if drawn.Value != "abcd" {
+			continue
+		}
+		runs := fixture.canvas.TextRuns(drawn)
+		if len(runs) != 2 || runs[0].Weight != medium || runs[1].Weight != bold || runs[0].Bytes != 2 || runs[1].Bytes != 2 {
+			t.Fatalf("highlight weights were lost or merged: %+v", runs)
+		}
+		return
+	}
+	t.Fatal("highlighted text was not painted")
+}
+
 func TestCodeEditorHighlightLineReceivesLogicalIndexAfterScrolling(t *testing.T) {
 	value := "same\n" + strings.Repeat("padding\n", 25) + "same"
 	fixture := newCodeFixture(value)
