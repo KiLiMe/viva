@@ -384,7 +384,10 @@ type vulkanAPI struct {
 
 type Renderer struct {
 	// The first image at a new size must be complete before X11 can expose it.
-	completeBeforePresent                      bool
+	completeBeforePresent bool
+	// waylandSurface is a Wayland window: its presentation waits on the
+	// render-finished semaphore, so the CPU does not wait for the frame first.
+	waylandSurface                             bool
 	api                                        *vulkanAPI
 	instance, surface, physical, device, queue uintptr
 	swapchain, renderPass, commandPool         uintptr
@@ -595,7 +598,7 @@ func New(config Config) (*Renderer, error) {
 	if err != nil {
 		return nil, err
 	}
-	renderer := &Renderer{api: api, width: config.Width, height: config.Height, scale: config.Scale, color: config.Clear, transparent: config.Transparent, source: config.Surface, newRasterizer: config.Rasterizer}
+	renderer := &Renderer{api: api, width: config.Width, height: config.Height, scale: config.Scale, color: config.Clear, transparent: config.Transparent, source: config.Surface, newRasterizer: config.Rasterizer, waylandSurface: config.Surface.Extension == "VK_KHR_wayland_surface"}
 	renderer.frame.margin = config.FrameMargin
 	renderer.rectangles = append(renderer.rectangles, config.Rectangles...)
 	renderer.rectangleBatches = render.GroupBatches(renderer.rectangleBatches, renderer.rectangles)
@@ -1087,8 +1090,12 @@ func (renderer *Renderer) presentOnce() (bool, error) {
 	// handing a partially drawn image to the window manager. Normal frames
 	// keep their semaphore-only presentation path.
 	if renderer.completeBeforePresent {
-		if err := vkCheck(renderer.api.waitForFences(renderer.device, 1, &renderer.fence, 1, math.MaxUint64), "wait for restored frame"); err != nil {
-			return false, err
+		// A Wayland compositor waits on the render-finished semaphore, so its
+		// queue never hands out an incomplete image; only X11 needs the wait.
+		if !renderer.waylandSurface {
+			if err := vkCheck(renderer.api.waitForFences(renderer.device, 1, &renderer.fence, 1, math.MaxUint64), "wait for restored frame"); err != nil {
+				return false, err
+			}
 		}
 		renderer.completeBeforePresent = false
 	}

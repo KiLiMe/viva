@@ -991,3 +991,40 @@ func TestResizeRecordsOnlyAcquiredImageAndCompletesBeforePresent(t *testing.T) {
 		t.Fatalf("recorded %v", recorded)
 	}
 }
+
+func TestWaylandResizeLeavesCompletionToPresentSemaphore(t *testing.T) {
+	r := newSuboptimalTestRenderer(vkSuccess, vkSuccess, new(int))
+	r.waylandSurface = true
+	r.width, r.height = 80, 80
+	r.api.getSwapchainImages = func(_, _ uintptr, count *uint32, images *uintptr) int32 {
+		if images != nil {
+			copy(unsafe.Slice(images, *count), []uintptr{101, 102, 103})
+		}
+		*count = 3
+		return vkSuccess
+	}
+	r.api.allocateCommandBuffers = func(_ uintptr, info *vkCommandBufferAllocateInfo, b *uintptr) int32 {
+		copy(unsafe.Slice(b, info.Count), []uintptr{601, 602, 603, 604})
+		return vkSuccess
+	}
+	r.api.endCommandBuffer = func(uintptr) int32 { return vkSuccess }
+	var calls []string
+	r.api.waitForFences = func(uintptr, uint32, *uintptr, uint32, uint64) int32 { calls = append(calls, "wait"); return vkSuccess }
+	r.api.queueSubmit = func(uintptr, uint32, *vkSubmitInfo, uintptr) int32 { calls = append(calls, "submit"); return vkSuccess }
+	r.api.queuePresent = func(uintptr, *vkPresentInfo) int32 { calls = append(calls, "present"); return vkSuccess }
+	if err := r.Resize(100, 100); err != nil {
+		t.Fatal(err)
+	}
+	for _, present := range []func() error{r.Present, r.PresentFull} {
+		calls = nil
+		if err := present(); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Present(); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(calls, []string{"wait", "submit", "present", "wait", "submit", "present"}) {
+			t.Fatalf("frame sequence %v", calls)
+		}
+	}
+}

@@ -918,6 +918,12 @@ func (w *gtkWindow) present(frame platform.Frame, err error) {
 	}
 	if dirty {
 		w.idle.Painted()
+		// Bring the swapchain to this frame's size before the scene and text
+		// uploads are staged, so rebuilding it does not wait for their GPU
+		// work to finish.
+		if w.wl != nil && w.wl.gpu != nil && w.wl.frame == 0 {
+			w.ensureGPUResize()
+		}
 		w.apply(merged)
 	}
 	if w.config.FramePresented != nil {
@@ -925,6 +931,19 @@ func (w *gtkWindow) present(frame platform.Frame, err error) {
 		// clock asks for the next one only now, so the event loop stays idle
 		// between frames and keeps reading input.
 		w.config.FramePresented()
+	}
+}
+
+// ensureGPUResize moves the Vulkan renderer's scale and swapchain to the
+// window's current size before a frame's uploads are staged.
+func (w *gtkWindow) ensureGPUResize() {
+	width, height := w.deviceSize()
+	if err := w.wl.gpu.SetScale(w.scale); err != nil {
+		w.wl.fallback(err)
+		return
+	}
+	if err := w.wl.gpu.Resize(uint32(width), uint32(height)); err != nil {
+		w.wl.fallback(err)
 	}
 }
 
