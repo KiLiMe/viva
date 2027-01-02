@@ -63,6 +63,7 @@ func (s *waylandSurface) closeGPU() {
 		s.s.c.destroyProxy(s.frame)
 		s.frame = 0
 	}
+	s.frameStartsRenderer = false
 	if s.gpu != nil {
 		s.gpu.Close()
 		s.gpu = nil

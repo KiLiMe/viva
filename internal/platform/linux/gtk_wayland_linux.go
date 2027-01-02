@@ -133,14 +133,8 @@ func openWaylandSession(g *gtkLibrary) (*wlSession, error) {
 			return 0
 		})
 		wlLists.frame = wlListener(func(data, callback, timestamp uintptr) uintptr {
-			if s, ok := wlObjects[data].(*waylandSurface); ok && s.frame == callback {
-				s.s.c.destroyProxy(callback)
-				s.frame = 0
-				if s.gpu != nil {
-					s.presentGPU()
-				} else {
-					s.firstWaylandFrame()
-				}
+			if s, ok := wlObjects[data].(*waylandSurface); ok {
+				s.frameCallback(callback)
 			}
 			return 0
 		})
@@ -358,6 +352,7 @@ type waylandSurface struct {
 	viewportWidth, viewportHeight             int32
 	gpu                                       *vulkan.Renderer
 	frame                                     uintptr // outstanding wl_surface.frame callback
+	frameStartsRenderer                       bool    // frame callback waits for the initial configure
 	pending                                   bool
 	buffers                                   []*wlBuffer
 	deferred                                  bool
@@ -471,6 +466,7 @@ func (s *waylandSurface) attach() error {
 		// GTK may draw before the initial xdg_surface.configure. Wait for
 		// the parent's first commit before sizing the swapchain. A bigger
 		// child would expand the toplevel's geometry and crop the window.
+		s.frameStartsRenderer = true
 		s.requestFrame(s.parent)
 	}
 	// A new subsurface takes effect with the next commit of its parent: make GTK draw once more.
@@ -520,6 +516,29 @@ func (s *waylandSurface) requestFrame(surface uintptr) {
 	c := s.s.c
 	s.frame = c.create(surface, 3, c.core["wl_callback"], 1, 0)
 	c.addListener(s.frame, wlLists.frame, s.id)
+}
+
+// frameCallback handles the compositor's wl_surface.frame callback. A CPU
+// window may submit its next frame now; a GPU window presents only when it
+// still has a pending frame to draw.
+func (s *waylandSurface) frameCallback(callback uintptr) {
+	if s.frame != callback {
+		return
+	}
+	s.s.c.destroyProxy(callback)
+	s.frame = 0
+	if s.frameStartsRenderer {
+		s.frameStartsRenderer = false
+		s.firstWaylandFrame()
+		return
+	}
+	if s.gpu != nil {
+		s.presentGPU()
+		return
+	}
+	if s.deferred || (s.w.scene != nil && s.w.scene.Pending()) {
+		s.presentCPU(s.w)
+	}
 }
 
 func (s *waylandSurface) firstWaylandFrame() {
@@ -864,7 +883,21 @@ func (s *waylandSurface) present(w *gtkWindow) {
 		s.presentGPU()
 		return
 	}
+	s.presentCPU(w)
+}
+
+// presentCPU paints what changed and shows it on a shared-memory buffer. Wayland
+// FIFO presents are paced by the compositor: keep one wl_surface.frame callback
+// outstanding, coalesce changes until it arrives, and leave the canvas for the
+// next attempt when every buffer is still with the compositor.
+func (s *waylandSurface) presentCPU(w *gtkWindow) {
 	if s.content == 0 || w.scene == nil {
+		return
+	}
+	if s.frame != 0 {
+		// The compositor has not started the previous frame yet. Painting now would only make a
+		// buffer older before it can be shown, so wait for the callback and show the latest canvas.
+		s.deferred = true
 		return
 	}
 	canvas := w.scene.Canvas
@@ -886,6 +919,7 @@ func (s *waylandSurface) present(w *gtkWindow) {
 	area := b.pending
 	area.Limit(canvas.Bounds())
 	if area.Empty() {
+		s.deferred = false
 		return // the buffer already holds the canvas as it is
 	}
 	for _, box := range area.Rects() {
@@ -897,9 +931,13 @@ func (s *waylandSurface) present(w *gtkWindow) {
 	if c.version(s.content) < 4 && (s.viewportWidth <= 0 || s.viewportHeight <= 0 || canvas.Width <= 0 || canvas.Height <= 0) {
 		// updateRegions sets the viewport and repeats the frame later. Until then, skip the frame: the
 		// buffer copied above is up to date, and the other buffers keep the damage still to be shown.
+		s.deferred = false
 		return
 	}
 	b.busy = true
+	// Ask for the frame callback before committing, so the next CPU frame waits for this one to
+	// start instead of queueing stale buffers behind it.
+	s.requestFrame(s.content)
 	c.request(s.content, 1, wlArg(b.buffer), 0, 0) // attach
 	for _, damage := range area.Rects() {
 		if c.version(s.content) >= 4 {
@@ -916,6 +954,7 @@ func (s *waylandSurface) present(w *gtkWindow) {
 	}
 	c.request(s.content, 6) // commit
 	c.flush(s.s.display)
+	s.deferred = false
 	w.firstPaint()
 }
 
