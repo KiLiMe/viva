@@ -419,6 +419,12 @@ func (edge *clusterEdges) include(r pangoRectangle, scale float64) {
 	}
 }
 
+func (engine *textEngine) caretXLocked(line *shapedLine, offset int32) float32 {
+	engine.strong, engine.weak = pangoRectangle{}, pangoRectangle{}
+	engine.services.layoutGetCursorPos(line.layout, offset, &engine.strong, &engine.weak)
+	return float32(engine.strong.X) / pangoScale
+}
+
 // tablesLocked reads the carets and the extents of the characters of value from its layout.
 func (engine *textEngine) tablesLocked(line *shapedLine, value string) {
 	if line.hasTables {
@@ -436,10 +442,7 @@ func (engine *textEngine) tablesLocked(line *shapedLine, value string) {
 	line.hasRTL = false
 	multi := false
 	for index, offset := range line.offsets {
-		engine.strong = pangoRectangle{}
-		engine.weak = pangoRectangle{}
-		services.layoutGetCursorPos(line.layout, offset, &engine.strong, &engine.weak)
-		line.carets = append(line.carets, float32(engine.strong.X)/pangoScale)
+		line.carets = append(line.carets, engine.caretXLocked(line, offset))
 		if index == clusters {
 			break
 		}
@@ -531,11 +534,17 @@ func (engine *textEngine) CaretFace(value string, style gfx.TextStyle, offset in
 	}
 	engine.mu.Lock()
 	defer engine.mu.Unlock()
-	line := engine.shapedFace(value, style.Size, style.Weight, style.Italic, style.Face)
-	if line == nil {
+	line, err := engine.lineFaceLocked(value, style.Size, style.Weight, style.Italic, style.Face)
+	if err != nil {
 		return engine.reference.Caret(value, style.Size, style.Weight, offset)
 	}
-	return line.carets[line.boundary(max(0, min(offset, len(value))))]
+	// Each Pango cursor query walks the layout. Avoid quadratic table
+	// construction for a single caret, but reuse tables built by hit testing.
+	if !line.hasTables && len(value) > 1024 {
+		return engine.caretXLocked(line, int32(gfx.GraphemeStart(value, offset)))
+	}
+	engine.tablesLocked(line, value)
+	return line.carets[line.boundary(offset)]
 }
 
 // Selection implements gfx.TextEngine: the extents of the characters of [start, end), joined
